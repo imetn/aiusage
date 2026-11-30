@@ -1,5 +1,5 @@
 import { realpathSync } from 'node:fs';
-import { mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { homedir, platform, tmpdir } from 'node:os';
@@ -10,6 +10,7 @@ const execFileAsync = promisify(execFile);
 const LABEL = 'com.aiusage.sync';
 const PLIST_PATH = join(homedir(), 'Library', 'LaunchAgents', `${LABEL}.plist`);
 const LOG_PATH = join(homedir(), '.aiusage', 'sync.log');
+const DEFAULT_MAX_LOG_BYTES = 2 * 1024 * 1024;
 const CRON_MARKER = '# aiusage-sync';
 
 export interface ScheduleStatus {
@@ -76,11 +77,13 @@ export function resolveCommandPaths(): { nodePath: string; scriptPath: string } 
 
 // ── macOS launchd ──
 
-async function enableLaunchd(intervalSeconds: number): Promise<ScheduleStatus> {
-  const { nodePath, scriptPath } = resolveCommandPaths();
-  await mkdir(join(homedir(), '.aiusage'), { recursive: true });
-
-  const plist = [
+export function buildLaunchdPlist(
+  nodePath: string,
+  scriptPath: string,
+  intervalSeconds: number,
+  logPath = LOG_PATH,
+): string {
+  return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
     '<plist version="1.0">',
@@ -96,14 +99,41 @@ async function enableLaunchd(intervalSeconds: number): Promise<ScheduleStatus> {
     '  </array>',
     '  <key>StartInterval</key>',
     `  <integer>${intervalSeconds}</integer>`,
+    '  <key>ProcessType</key>',
+    '  <string>Background</string>',
+    '  <key>LowPriorityIO</key>',
+    '  <true/>',
+    '  <key>Nice</key>',
+    '  <integer>10</integer>',
     '  <key>StandardOutPath</key>',
-    `  <string>${escapeXml(LOG_PATH)}</string>`,
+    `  <string>${escapeXml(logPath)}</string>`,
     '  <key>StandardErrorPath</key>',
-    `  <string>${escapeXml(LOG_PATH)}</string>`,
+    `  <string>${escapeXml(logPath)}</string>`,
     '</dict>',
     '</plist>',
     '',
   ].join('\n');
+}
+
+export async function rotateSyncLogIfNeeded(
+  logPath = LOG_PATH,
+  maxBytes = DEFAULT_MAX_LOG_BYTES,
+): Promise<boolean> {
+  try {
+    const info = await stat(logPath);
+    if (info.size <= maxBytes) return false;
+    await rename(logPath, `${logPath}.1`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function enableLaunchd(intervalSeconds: number): Promise<ScheduleStatus> {
+  const { nodePath, scriptPath } = resolveCommandPaths();
+  await mkdir(join(homedir(), '.aiusage'), { recursive: true });
+
+  const plist = buildLaunchdPlist(nodePath, scriptPath, intervalSeconds);
 
   try { await execFileAsync('launchctl', ['unload', PLIST_PATH]); } catch { /* ok */ }
   await writeFile(PLIST_PATH, plist, 'utf-8');

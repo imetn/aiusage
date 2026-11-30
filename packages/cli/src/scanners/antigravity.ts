@@ -1,9 +1,10 @@
-import { readdir, readFile, realpath } from 'node:fs/promises';
+import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import type { IngestBreakdown } from '@aiusage/shared';
 import {
-  parseTs, dateKey, initDateMap, accumulate, finalize, inferProviderFromModel, resolveProjectFields,
+  parseTs, dateKey, initDateMap, accumulate, finalize, inferProviderFromModel,
+  modifiedSinceCutoffMs, resolveProjectFields,
 } from './utils.js';
 import {
   ANTIGRAVITY_MODEL_IDS,
@@ -13,6 +14,7 @@ import {
   rememberAntigravityModel,
   type AntigravityUsage,
 } from './antigravity-db.js';
+import { getSharedScanCache, type ScanCache } from '../scan-cache.js';
 
 interface AntigravityBrowserMetadata {
   highlights?: Array<{ start_time?: string; end_time?: string }>;
@@ -72,8 +74,14 @@ export async function discoverAntigravityRoots(
   return unique;
 }
 
-async function readAntigravityData(baseDir?: string): Promise<AntigravityData> {
+async function readAntigravityData(
+  baseDir?: string,
+  targetDates?: Set<string>,
+  cacheOverride?: ScanCache,
+): Promise<AntigravityData> {
   const roots = await discoverAntigravityRoots(baseDir);
+  const cutoffMs = modifiedSinceCutoffMs(targetDates);
+  const cache = cacheOverride ?? await getSharedScanCache();
   const records: AntigravityUsage[] = [];
   const contexts = new Map<string, UsageContext>();
   const legacy = new Map<string, { timestamp: Date; channel: 'cli' | 'ide' }>();
@@ -82,22 +90,50 @@ async function readAntigravityData(baseDir?: string): Promise<AntigravityData> {
   for (const root of roots) {
     const channel = root.endsWith('antigravity-cli') || root.endsWith('antigravity-acp') ? 'cli' : 'ide';
     const dates = new Map<string, Date>();
-    await collectBrainSessionDates(join(root, 'brain'), dates);
-    await collectBrowserSessionDates(join(root, 'browser_recordings'), dates);
+    await collectBrainSessionDates(join(root, 'brain'), dates, cutoffMs);
+    await collectBrowserSessionDates(join(root, 'browser_recordings'), dates, cutoffMs);
+    const legacySessionsInTargetDates = new Set<string>();
     for (const [sessionId, timestamp] of dates) {
       const previous = legacy.get(sessionId);
       if (!previous || timestamp < previous.timestamp) legacy.set(sessionId, { timestamp, channel });
+      if (!targetDates || targetDates.has(dateKey(timestamp))) {
+        legacySessionsInTargetDates.add(sessionId);
+      }
     }
     const files = (await entries(join(root, 'conversations'))).filter(entry => entry.isFile()).sort((a, b) => a.name.localeCompare(b.name));
     const dbNames = new Set(files.filter(entry => entry.name.endsWith('.db')).map(entry => entry.name.slice(0, -3)));
     const opaqueCount = files.filter(entry => entry.name.endsWith('.pb') && !dbNames.has(entry.name.slice(0, -3))).length;
     if (opaqueCount) console.warn(`Antigravity: ${opaqueCount} legacy opaque conversation(s) expose no supported offline Token data; activity metadata is retained.`);
-    for (const file of files.filter(entry => entry.name.endsWith('.db'))) {
-      let conversation;
-      try {
-        conversation = await readAntigravityConversation(join(root, 'conversations', file.name));
-      } catch (error) {
-        throw new Error('Antigravity conversation database could not be decoded; sync was stopped to preserve previous uploads', { cause: error });
+
+    const dbFiles = files.filter(entry => entry.name.endsWith('.db'));
+    const dbCandidates = await Promise.all(dbFiles.map(async (file) => {
+      const dbPath = join(root, 'conversations', file.name);
+      const sessionId = file.name.slice(0, -3);
+      const [dbStat, walStat] = await Promise.all([
+        stat(dbPath).catch(() => null),
+        stat(`${dbPath}-wal`).catch(() => null),
+      ]);
+      if (!dbStat) return null;
+      const walSize = walStat?.size ?? 0;
+      const walMtimeMs = walStat?.mtimeMs ?? 0;
+      const effectiveMtimeMs = walSize > 0 ? Math.max(dbStat.mtimeMs, walMtimeMs) : dbStat.mtimeMs;
+      if (cutoffMs !== undefined && effectiveMtimeMs < cutoffMs && !legacySessionsInTargetDates.has(sessionId)) {
+        return null;
+      }
+      return { dbPath, dbStat, walMtimeMs, walSize };
+    }));
+
+    for (const candidate of dbCandidates) {
+      if (!candidate) continue;
+      const { dbPath, dbStat, walMtimeMs, walSize } = candidate;
+      let conversation = cache.getAntigravity(dbPath, dbStat.mtimeMs, dbStat.size, walMtimeMs, walSize);
+      if (!conversation) {
+        try {
+          conversation = await readAntigravityConversation(dbPath);
+        } catch (error) {
+          throw new Error('Antigravity conversation database could not be decoded; sync was stopped to preserve previous uploads', { cause: error });
+        }
+        cache.setAntigravity(dbPath, dbStat.mtimeMs, dbStat.size, walMtimeMs, walSize, conversation);
       }
       if (conversation.learnedModels) {
         for (const [id, model] of conversation.learnedModels) {
@@ -131,11 +167,12 @@ export async function scanAntigravityDates(
   targetDates: string[],
   baseDir?: string,
   projectAliases?: Record<string, string>,
+  cache?: ScanCache,
 ): Promise<Map<string, IngestBreakdown[]>> {
   const dates = new Set(targetDates);
   const grouped = initDateMap(dates);
   if (!dates.size) return finalize(grouped);
-  const data = await readAntigravityData(baseDir);
+  const data = await readAntigravityData(baseDir, dates, cache);
   const sessions = new Map<string, Set<string>>();
   for (const record of data.records) {
     const day = dateKey(record.timestamp!);
@@ -195,18 +232,45 @@ export async function discoverAntigravityProjects(baseDir?: string): Promise<str
     .filter(project => project !== 'unknown').sort();
 }
 
-async function collectBrainSessionDates(dir: string, sessionDates: Map<string, Date>): Promise<void> {
+async function statIfExists(filePath: string) {
+  try {
+    return await stat(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw new Error('Antigravity activity metadata could not be read; sync was stopped to preserve previous uploads', { cause: error });
+  }
+}
+
+async function collectBrainSessionDates(
+  dir: string,
+  sessionDates: Map<string, Date>,
+  cutoffMs?: number,
+): Promise<void> {
   for (const entry of await entries(dir)) {
     if (!entry.isDirectory()) continue;
-    const metadata = await readJson<AntigravityArtifactMetadata>(join(dir, entry.name, 'task.md.metadata.json'));
+    const metadataPath = join(dir, entry.name, 'task.md.metadata.json');
+    if (cutoffMs !== undefined) {
+      const st = await statIfExists(metadataPath);
+      if (!st || st.mtimeMs < cutoffMs) continue;
+    }
+    const metadata = await readJson<AntigravityArtifactMetadata>(metadataPath);
     const timestamp = parseTs(metadata?.updatedAt);
     if (timestamp) upsertSessionDate(sessionDates, entry.name, timestamp);
   }
 }
-async function collectBrowserSessionDates(dir: string, sessionDates: Map<string, Date>): Promise<void> {
+async function collectBrowserSessionDates(
+  dir: string,
+  sessionDates: Map<string, Date>,
+  cutoffMs?: number,
+): Promise<void> {
   for (const entry of await entries(dir)) {
     if (!entry.isDirectory()) continue;
-    const metadata = await readJson<AntigravityBrowserMetadata>(join(dir, entry.name, 'metadata.json'));
+    const metadataPath = join(dir, entry.name, 'metadata.json');
+    if (cutoffMs !== undefined) {
+      const st = await statIfExists(metadataPath);
+      if (!st || st.mtimeMs < cutoffMs) continue;
+    }
+    const metadata = await readJson<AntigravityBrowserMetadata>(metadataPath);
     const timestamp = parseTs(metadata?.highlights?.[0]?.start_time ?? metadata?.highlights?.[0]?.end_time);
     if (timestamp) upsertSessionDate(sessionDates, entry.name, timestamp);
   }

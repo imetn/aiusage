@@ -1,9 +1,23 @@
-import { open, readdir } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { open, readdir, stat } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import * as zlib from 'node:zlib';
 import { dateKey, keepFilesModifiedSince, parseTs, resolveProjectFields, runWithConcurrency, type ProjectFields } from './scanners/utils.js';
+import {
+  collectCodexSessionFiles as collectAllCodexSessionFiles,
+  createCodexUsageLineParser,
+  detectCodexServiceTier,
+  openCodexLineStream,
+} from './scanners/codex.js';
+import {
+  getSharedScanCache,
+  type CachedCodexActivityFile,
+  type CachedCodexActivityRecord,
+  type CachedCodexActivityUserMessage,
+  type ScanCache,
+} from './scan-cache.js';
 import type { ReportRange } from './report.js';
 
 const FILE_CONCURRENCY = 16;
@@ -88,6 +102,7 @@ interface BuildActivityReportOptions {
   projectAliases?: Record<string, string>;
   codexDir?: string;
   claudeProjectsDirs?: string[];
+  cache?: ScanCache;
 }
 
 interface ScanStats {
@@ -323,31 +338,209 @@ async function scanCodexActivity(
   const acc = createAccumulator(targetDates, options.projectAliases);
   const files = await keepFilesModifiedSince(await collectCodexSessionFiles(baseDir), targetDates, path => path);
   acc.stats.filesScanned = files.length;
-  await runWithConcurrency(files, FILE_CONCURRENCY, async filePath => {
-    await processCodexFile(filePath, acc);
+  const cache = options.cache ?? await getSharedScanCache();
+
+  const parsedByFile: Array<CachedCodexActivityFile | undefined> = Array.from({ length: files.length });
+  await runWithConcurrency(files, FILE_CONCURRENCY, async (filePath, index) => {
+    const st = await stat(filePath).catch(() => null);
+    if (st) {
+      const cached = cache.getCodexActivity(filePath, st.mtimeMs, st.size);
+      if (cached) {
+        parsedByFile[index] = cached;
+        return;
+      }
+    }
+    const parsed = await parseCodexActivityFile(filePath);
+    parsedByFile[index] = parsed;
+    if (st && parsed) {
+      cache.setCodexActivity(filePath, st.mtimeMs, st.size, parsed);
+    }
   });
+
+  for (const parsed of parsedByFile) {
+    if (parsed) applyCodexActivityFile(parsed, acc);
+  }
   return finalizeActivity(acc);
 }
 
-async function processCodexFile(filePath: string, acc: ActivityAccumulator): Promise<void> {
-  const compressed = filePath.endsWith('.zst');
-  // Codex compresses old rollouts; zstd needs Node 22.15+, older runtimes skip them
-  if (compressed && typeof zlib.createZstdDecompress !== 'function') return;
-  let fh;
-  try {
-    fh = await open(filePath, 'r');
-  } catch {
-    return;
-  }
+/**
+ * Single-pass pre-warm used by `sync`: reads each changed Codex session file ONCE
+ * and populates both the usage and activity entries in the shared scan cache.
+ */
+export async function prewarmCodexUnifiedCache(
+  targetDates: Iterable<string> | undefined,
+  codexDir?: string,
+  cacheOverride?: ScanCache,
+): Promise<void> {
+  const cache = cacheOverride ?? await getSharedScanCache();
+  if (cache.disabled) return;
+  const baseDir = codexDir ?? join(homedir(), '.codex');
+  const [serviceTier, allFiles] = await Promise.all([
+    detectCodexServiceTier(baseDir),
+    collectAllCodexSessionFiles(baseDir),
+  ]);
+  const files = await keepFilesModifiedSince(allFiles, targetDates, path => path);
+  if (files.length === 0) return;
 
+  await runWithConcurrency(files, FILE_CONCURRENCY, async (filePath) => {
+    const st = await stat(filePath).catch(() => null);
+    if (!st) return;
+    const needUsage = !cache.getCodexUsage(filePath, st.mtimeMs, st.size, serviceTier);
+    const needActivity = !cache.getCodexActivity(filePath, st.mtimeMs, st.size);
+    if (!needUsage && !needActivity) return;
+
+    const opened = openCodexLineStream(filePath);
+    if (!opened) return;
+    const usageParser = needUsage
+      ? createCodexUsageLineParser(filePath, serviceTier, new Date(st.mtimeMs))
+      : undefined;
+    const activityParser = needActivity
+      ? createCodexActivityLineParser(filePath)
+      : undefined;
+
+    try {
+      const rl = createInterface({
+        input: opened.lineInput,
+        crlfDelay: Infinity,
+      });
+      for await (const line of rl) {
+        if (usageParser) usageParser.feedLine(line);
+        if (activityParser) activityParser.feedLine(line);
+      }
+    } catch {
+      // Truncated or corrupt file: keep what was read
+    } finally {
+      opened.cleanup();
+    }
+
+    if (usageParser) {
+      cache.setCodexUsage(filePath, st.mtimeMs, st.size, serviceTier, usageParser.finish());
+    }
+    if (activityParser) {
+      cache.setCodexActivity(filePath, st.mtimeMs, st.size, activityParser.finish());
+    }
+  });
+}
+
+function isMaybeRelevantCodexActivityLine(line: string): boolean {
+  return line.includes('"session_meta"')
+    || line.includes('"turn_context"')
+    || line.includes('"function_call"')
+    || line.includes('"custom_tool_call"')
+    || line.includes('"web_search_call"')
+    || line.includes('"tool_search_call"')
+    || line.includes('"image_generation_call"')
+    || line.includes('"user_message"')
+    || line.includes('"UserMessage"')
+    || line.includes('"task_started"')
+    || line.includes('"task_complete"')
+    || line.includes('"context_compacted"')
+    || line.includes('"thread_rolled_back"')
+    || line.includes('"turn_aborted"')
+    || line.includes('"mcp_tool_call_end"');
+}
+
+export interface CodexActivityLineParser {
+  feedLine(line: string): void;
+  finish(): CachedCodexActivityFile;
+}
+
+export function createCodexActivityLineParser(filePath: string): CodexActivityLineParser {
   const fallbackSessionId = basename(filePath).replace(/\.jsonl(\.zst)?$/, '');
   let sessionId = fallbackSessionId;
-  let projectFields: ProjectFields = { project: 'unknown', projectDisplay: 'unknown' };
+  let currentProject = 'unknown';
   let automated = false;
+  const sessions = new Set<string>();
+  const records: CachedCodexActivityRecord[] = [];
   // Newer rollouts log typed text as item_completed/UserMessage, older ones as event_msg/user_message
   const itemMessages: CodexUserMessage[] = [];
   const eventMessages: CodexUserMessage[] = [];
 
+  return {
+    feedLine(line: string): void {
+      if (!line) return;
+      if (!isMaybeRelevantCodexActivityLine(line)) return;
+      if (Buffer.byteLength(line) > MAX_LINE_BYTES) return;
+
+      let record: CodexRecord;
+      try {
+        record = JSON.parse(line);
+      } catch {
+        return;
+      }
+
+      if (record.type === 'session_meta') {
+        const id = stringValue(record.payload?.id);
+        if (id) sessionId = id;
+        automated = isAutomatedCodexSession(record.payload);
+        sessions.add(`codex:${sessionId}`);
+        return;
+      }
+
+      if (record.type === 'turn_context') {
+        const cwd = stringValue(record.payload?.cwd);
+        if (cwd) currentProject = cwd;
+        return;
+      }
+
+      const ts = parseTs(record.timestamp);
+      if (!ts) return;
+      const usageDate = dateKey(ts);
+
+      if (record.type === 'response_item') {
+        collectCodexResponseItem(record.payload?.item ?? record.payload, usageDate, currentProject, sessionId, filePath, records);
+        return;
+      }
+
+      if (record.type === 'event_msg') {
+        const message = codexUserMessage(record);
+        if (message) {
+          (record.payload?.type === 'item_completed' ? itemMessages : eventMessages)
+            .push({ ...message, usageDate, project: currentProject });
+          return;
+        }
+        collectCodexEvent(record, usageDate, currentProject, sessionId, filePath, records);
+      }
+    },
+    finish(): CachedCodexActivityFile {
+      const userMessages: CachedCodexActivityUserMessage[] = [];
+      if (!automated) {
+        for (const message of itemMessages.length ? itemMessages : eventMessages) {
+          const text = codexTypedText(message.text);
+          if (!text) continue;
+          const normalized = normalizeMessageText(text);
+          userMessages.push({
+            usageDate: message.usageDate,
+            project: message.project,
+            sessionId,
+            timestamp: message.timestamp,
+            ...(normalized ? { contentHash: hashNormalizedText(normalized) } : {}),
+            chars: countChars(text),
+            fallbackKey: `${filePath}:${message.usageDate}:${sessionId}:user:${message.timestamp}`,
+          });
+        }
+      }
+      return {
+        sessions: [...sessions],
+        records,
+        userMessages,
+      };
+    },
+  };
+}
+
+async function parseCodexActivityFile(filePath: string): Promise<CachedCodexActivityFile | undefined> {
+  const compressed = filePath.endsWith('.zst');
+  // Codex compresses old rollouts; zstd needs Node 22.15+, older runtimes skip them
+  if (compressed && typeof zlib.createZstdDecompress !== 'function') return undefined;
+  let fh;
+  try {
+    fh = await open(filePath, 'r');
+  } catch {
+    return undefined;
+  }
+
+  const parser = createCodexActivityLineParser(filePath);
   try {
     const stream = fh.createReadStream();
     const rl = createInterface({
@@ -356,49 +549,7 @@ async function processCodexFile(filePath: string, acc: ActivityAccumulator): Pro
     });
 
     for await (const line of rl) {
-      if (!line) continue;
-      if (Buffer.byteLength(line) > MAX_LINE_BYTES) continue;
-
-      let record: CodexRecord;
-      try {
-        record = JSON.parse(line);
-      } catch {
-        continue;
-      }
-
-      if (record.type === 'session_meta') {
-        const id = stringValue(record.payload?.id);
-        if (id) sessionId = id;
-        automated = isAutomatedCodexSession(record.payload);
-        acc.stats.sessions.add(`codex:${sessionId}`);
-        continue;
-      }
-
-      if (record.type === 'turn_context') {
-        const cwd = stringValue(record.payload?.cwd);
-        if (cwd) projectFields = resolveProjectFields(cwd, acc.projectAliases);
-        continue;
-      }
-
-      const ts = parseTs(record.timestamp);
-      if (!ts) continue;
-      const usageDate = dateKey(ts);
-      if (!acceptsDate(acc, usageDate)) continue;
-
-      if (record.type === 'response_item') {
-        handleCodexResponseItem(record.payload?.item ?? record.payload, usageDate, projectFields, sessionId, filePath, record.timestamp ?? '', acc);
-        continue;
-      }
-
-      if (record.type === 'event_msg') {
-        const message = codexUserMessage(record);
-        if (message) {
-          (record.payload?.type === 'item_completed' ? itemMessages : eventMessages)
-            .push({ ...message, usageDate, projectFields });
-          continue;
-        }
-        handleCodexEvent(record, usageDate, projectFields, sessionId, filePath, acc);
-      }
+      parser.feedLine(line);
     }
   } catch {
     // Truncated or corrupt file: keep what was read
@@ -406,20 +557,46 @@ async function processCodexFile(filePath: string, acc: ActivityAccumulator): Pro
     await fh.close();
   }
 
-  if (automated) return;
-  for (const message of itemMessages.length ? itemMessages : eventMessages) {
-    const text = codexTypedText(message.text);
-    if (!text) continue;
+  return parser.finish();
+}
+
+function applyCodexActivityFile(parsed: CachedCodexActivityFile, acc: ActivityAccumulator): void {
+  for (const session of parsed.sessions) {
+    acc.stats.sessions.add(session);
+  }
+  for (const rec of parsed.records) {
+    if (!acceptsDate(acc, rec.usageDate)) continue;
+    const projectFields: ProjectFields = rec.project === 'unknown'
+      ? { project: 'unknown', projectDisplay: 'unknown' }
+      : resolveProjectFields(rec.project, acc.projectAliases);
+    addActivity(acc, {
+      usageDate: rec.usageDate,
+      provider: 'openai',
+      product: 'codex',
+      projectFields,
+      sessionId: rec.sessionId,
+      kind: rec.kind as ActivityKind,
+      name: rec.name,
+      confidence: rec.confidence,
+      dedupeKey: rec.dedupeKey,
+      amount: rec.amount,
+    });
+  }
+  for (const msg of parsed.userMessages) {
+    if (!acceptsDate(acc, msg.usageDate)) continue;
+    const projectFields: ProjectFields = msg.project === 'unknown'
+      ? { project: 'unknown', projectDisplay: 'unknown' }
+      : resolveProjectFields(msg.project, acc.projectAliases);
     addUserMessage(acc, {
       provider: 'openai',
       product: 'codex',
-      usageDate: message.usageDate,
-      projectFields: message.projectFields,
-      sessionId,
-      timestamp: message.timestamp,
-      content: text,
-      chars: countChars(text),
-      fallbackKey: `${filePath}:${message.usageDate}:${sessionId}:user:${message.timestamp}`,
+      usageDate: msg.usageDate,
+      projectFields,
+      sessionId: msg.sessionId,
+      timestamp: msg.timestamp,
+      contentHash: msg.contentHash,
+      chars: msg.chars,
+      fallbackKey: msg.fallbackKey,
     });
   }
 }
@@ -428,10 +605,10 @@ interface CodexUserMessage {
   timestamp: string;
   text: string;
   usageDate: string;
-  projectFields: ProjectFields;
+  project: string;
 }
 
-function codexUserMessage(record: CodexRecord): Omit<CodexUserMessage, 'usageDate' | 'projectFields'> | undefined {
+function codexUserMessage(record: CodexRecord): Omit<CodexUserMessage, 'usageDate' | 'project'> | undefined {
   const payload = record.payload;
   if (payload?.type === 'user_message') {
     return { timestamp: record.timestamp ?? '', text: stringValue(payload.message) ?? '' };
@@ -467,14 +644,13 @@ export function codexTypedText(raw: string): string | undefined {
   return text.trim() ? text : undefined;
 }
 
-function handleCodexResponseItem(
+function collectCodexResponseItem(
   item: CodexResponseItem | undefined,
   usageDate: string,
-  projectFields: ProjectFields,
+  project: string,
   sessionId: string,
   filePath: string,
-  timestamp: string,
-  acc: ActivityAccumulator,
+  out: CachedCodexActivityRecord[],
 ): void {
   if (!item?.type) return;
   const callId = item.call_id;
@@ -487,11 +663,9 @@ function handleCodexResponseItem(
     const name = item.name ?? 'unknown';
     const args = parseJsonObject(item.arguments);
     const kind: ActivityKind = name === 'spawn_agent' ? 'agent_call' : 'function_call';
-    addActivity(acc, {
+    out.push({
       usageDate,
-      provider: 'openai',
-      product: 'codex',
-      projectFields,
+      project,
       sessionId,
       kind,
       name: kind === 'agent_call' ? stringValue(args.agent_type) ?? name : name,
@@ -500,11 +674,9 @@ function handleCodexResponseItem(
     });
 
     for (const skillName of extractSkillProxyNames(item.arguments)) {
-      addActivity(acc, {
+      out.push({
         usageDate,
-        provider: 'openai',
-        product: 'codex',
-        projectFields,
+        project,
         sessionId,
         kind: 'skill_proxy',
         name: skillName,
@@ -516,11 +688,9 @@ function handleCodexResponseItem(
   }
 
   if (item.type === 'custom_tool_call') {
-    addActivity(acc, {
+    out.push({
       usageDate,
-      provider: 'openai',
-      product: 'codex',
-      projectFields,
+      project,
       sessionId,
       kind: 'custom_tool_call',
       name: item.name ?? 'unknown',
@@ -531,11 +701,9 @@ function handleCodexResponseItem(
   }
 
   if (item.type === 'web_search_call' || item.type === 'tool_search_call' || item.type === 'image_generation_call') {
-    addActivity(acc, {
+    out.push({
       usageDate,
-      provider: 'openai',
-      product: 'codex',
-      projectFields,
+      project,
       sessionId,
       kind: item.type === 'web_search_call'
         ? 'web_search'
@@ -549,13 +717,13 @@ function handleCodexResponseItem(
   }
 }
 
-function handleCodexEvent(
+function collectCodexEvent(
   record: CodexRecord,
   usageDate: string,
-  projectFields: ProjectFields,
+  project: string,
   sessionId: string,
   filePath: string,
-  acc: ActivityAccumulator,
+  out: CachedCodexActivityRecord[],
 ): void {
   const payloadType = record.payload?.type;
   const kind = payloadType === 'task_started' || payloadType === 'task_complete'
@@ -572,11 +740,9 @@ function handleCodexEvent(
   if (!kind) return;
 
   const callId = stringValue(record.payload?.call_id);
-  addActivity(acc, {
+  out.push({
     usageDate,
-    provider: 'openai',
-    product: 'codex',
-    projectFields,
+    project,
     sessionId,
     kind,
     name: payloadType ?? kind,
@@ -780,17 +946,21 @@ function addUserMessage(
     sessionId: string;
     timestamp: string;
     content?: string;
+    contentHash?: string;
     chars: number;
     fallbackKey: string;
     id?: string;
   },
 ): void {
   const source = `${input.provider}/${input.product}`;
-  const normalized = normalizeMessageText(input.content);
+  const contentHash = input.contentHash ?? (() => {
+    const normalized = normalizeMessageText(input.content);
+    return normalized ? hashNormalizedText(normalized) : undefined;
+  })();
   const key = input.id
     ? `${source}:user_message:${input.id}`
-    : normalized
-    ? `${source}:user_message:${input.sessionId}:${input.timestamp}:${normalized}`
+    : contentHash
+    ? `${source}:user_message:${input.sessionId}:${input.timestamp}:${contentHash}`
     : `${source}:user_message:${input.fallbackKey}`;
   if (acc.stats.userMessages.has(key)) return;
   acc.stats.userMessages.add(key);
@@ -972,6 +1142,10 @@ function extractClaudeMessageText(content: ClaudeContentBlock[] | string | undef
 function normalizeMessageText(value: string | undefined): string | undefined {
   const normalized = value?.replace(/\s+/g, ' ').trim();
   return normalized || undefined;
+}
+
+function hashNormalizedText(normalized: string): string {
+  return createHash('sha256').update(normalized).digest('hex');
 }
 
 function extractSkillProxyNames(rawArguments?: string): string[] {

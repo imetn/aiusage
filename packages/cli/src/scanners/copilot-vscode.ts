@@ -1,10 +1,11 @@
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import type { IngestBreakdown } from '@aiusage/shared';
 import {
   dateKey,
   inferProviderFromModel,
+  keepFilesModifiedSince,
   parseTs,
   projectFromPath,
   walkFiles,
@@ -24,14 +25,19 @@ export async function scanCopilotVscodeDates(
   const dates = new Set(targetDates);
   const dir = baseDir ?? join(homedir(), 'Library', 'Application Support', 'Code', 'logs');
   const workspaceDir = workspaceStorageDir ?? join(homedir(), 'Library', 'Application Support', 'Code', 'User', 'workspaceStorage');
-  const [allLogs, allJson, allJsonl] = await Promise.all([
+  const [allLogs, chatSessions] = await Promise.all([
     walkFiles(dir, '.log'),
-    walkFiles(workspaceDir, '.json'),
-    walkFiles(workspaceDir, '.jsonl'),
+    collectWorkspaceChatSessions(workspaceDir),
   ]);
-  const logFiles = allLogs.filter((filePath) => basename(filePath) === 'GitHub Copilot Chat.log');
-  const sessionFiles = allJson.filter(isChatSessionFile);
-  const crdtSessionFiles = allJsonl.filter(isChatSessionFile);
+  const [logFiles, sessionFiles, crdtSessionFiles] = await Promise.all([
+    keepFilesModifiedSince(
+      allLogs.filter((filePath) => basename(filePath) === 'GitHub Copilot Chat.log'),
+      dates,
+      filePath => filePath,
+    ),
+    keepFilesModifiedSince(chatSessions.jsonFiles, dates, filePath => filePath),
+    keepFilesModifiedSince(chatSessions.jsonlFiles, dates, filePath => filePath),
+  ]);
   if (logFiles.length === 0 && sessionFiles.length === 0 && crdtSessionFiles.length === 0) {
     return emptyResult(dates);
   }
@@ -352,8 +358,38 @@ function normalizeWorkspaceModel(raw?: string): string {
   return raw.replace(/^copilot\//, '').trim();
 }
 
-function isChatSessionFile(filePath: string): boolean {
-  return basename(dirname(filePath)) === 'chatSessions';
+async function collectWorkspaceChatSessions(
+  workspaceDir: string,
+): Promise<{ jsonFiles: string[]; jsonlFiles: string[] }> {
+  const jsonFiles: string[] = [];
+  const jsonlFiles: string[] = [];
+  await walkChatSessions(workspaceDir, jsonFiles, jsonlFiles);
+  jsonFiles.sort();
+  jsonlFiles.sort();
+  return { jsonFiles, jsonlFiles };
+}
+
+async function walkChatSessions(
+  dir: string,
+  jsonFiles: string[],
+  jsonlFiles: string[],
+): Promise<void> {
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const inChatSessions = basename(dir) === 'chatSessions';
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      await walkChatSessions(full, jsonFiles, jsonlFiles);
+    } else if (inChatSessions) {
+      if (entry.name.endsWith('.json')) jsonFiles.push(full);
+      else if (entry.name.endsWith('.jsonl')) jsonlFiles.push(full);
+    }
+  }
 }
 
 function normalizeTokenizedWorkspaceModel(raw?: string): string {

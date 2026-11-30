@@ -238,6 +238,8 @@ async function processJsonlFile(
 
     for await (const line of rl) {
       if (!line) continue;
+      // 跳过不含 usage 的行（如 user / tool_result / progress），避免对巨型工具输出做 JSON.parse
+      if (!line.includes('"usage"')) continue;
 
       // 大行保护
       if (Buffer.byteLength(line) > MAX_LINE_BYTES) continue;

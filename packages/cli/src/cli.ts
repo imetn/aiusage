@@ -7,7 +7,8 @@ import { scanAnthropicApiDates } from './scanners/anthropic-admin-api.js';
 import { scanAnthropicCsvDates } from './scanners/anthropic-csv.js';
 import { buildLocalReport, parseReportRange } from './report.js';
 import { renderReport } from './render.js';
-import { buildActivityReport, renderActivityReport, type ActivityItem } from './activity.js';
+import { buildActivityReport, prewarmCodexUnifiedCache, renderActivityReport, type ActivityItem } from './activity.js';
+import { flushSharedScanCache } from './scan-cache.js';
 import {
   type AIUsageConfig,
   type SyncTarget,
@@ -21,7 +22,7 @@ import {
   writeConfig,
 } from './config.js';
 import { defaultLookbackDays, enrollDevice, fetchHealth, uploadDailyUsage } from './api.js';
-import { disableSchedule, enableSchedule, formatInterval, getScheduleStatus, parseInterval } from './schedule.js';
+import { disableSchedule, enableSchedule, formatInterval, getScheduleStatus, parseInterval, rotateSyncLogIfNeeded } from './schedule.js';
 import { runDoctor } from './doctor.js';
 import { getVersion } from './version.js';
 import { discoverProjects } from './project.js';
@@ -170,6 +171,7 @@ async function runScan(flags: Record<string, string | boolean>, positionals: str
   const results = dates.length === 1
     ? [await scanDate(dates[0], { projectAliases: config.projectAliases, opencodeDbPaths, tools })]
     : await scanDates(dates, { projectAliases: config.projectAliases, opencodeDbPaths, tools });
+  await flushSharedScanCache();
 
   if (isJson) {
     console.log(JSON.stringify(results.length === 1 ? results[0] : results, null, 2));
@@ -247,6 +249,7 @@ async function runReport(flags: Record<string, string | boolean>, positionals: s
     pricingCatalog: pricing.catalog,
     pricingInfo: pricing.info,
   });
+  await flushSharedScanCache();
 
   if (flags.json) {
     console.log(JSON.stringify(report, null, 2));
@@ -269,6 +272,7 @@ async function runActivity(flags: Record<string, string | boolean>, positionals:
     projectAliases: config.projectAliases,
     dates,
   });
+  await flushSharedScanCache();
 
   if (flags.json) {
     console.log(JSON.stringify(report, null, 2));
@@ -396,13 +400,21 @@ async function runSyncSnapshot(flags: Record<string, string | boolean>, position
   // 扫描一次，所有 target 共享结果
   console.log(`扫描 ${targetDates.length} 天 (${targetDates[0]} ~ ${targetDates[targetDates.length - 1]}) ...`);
 
-  const [results, activityReport] = await Promise.all([
-    scanDates(targetDates, {
-      projectAliases: config.projectAliases,
-      opencodeDbPaths: config.scanner?.opencodeDbPaths,
-    }),
-    buildActivityReport('all', { dates: targetDates, projectAliases: config.projectAliases }),
-  ]);
+  let results: Awaited<ReturnType<typeof scanDates>>;
+  let activityReport: Awaited<ReturnType<typeof buildActivityReport>>;
+  try {
+    await prewarmCodexUnifiedCache(targetDates);
+    [results, activityReport] = await Promise.all([
+      scanDates(targetDates, {
+        projectAliases: config.projectAliases,
+        opencodeDbPaths: config.scanner?.opencodeDbPaths,
+      }),
+      buildActivityReport('all', { dates: targetDates, projectAliases: config.projectAliases }),
+    ]);
+  } finally {
+    await flushSharedScanCache();
+    await rotateSyncLogIfNeeded();
+  }
   const visibility = config.privacy?.projectVisibility;
   const resultsByDate = new Map(results.map(result => [result.usageDate, result]));
   const activityByDate = buildActivityPayloadByDate(activityReport.items, visibility);

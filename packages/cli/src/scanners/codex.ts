@@ -1,5 +1,5 @@
 import { createReadStream } from 'node:fs';
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import { createInterface } from 'node:readline';
@@ -7,6 +7,7 @@ import type { Readable } from 'node:stream';
 import * as zlib from 'node:zlib';
 import { calculateCost, type IngestBreakdown } from '@aiusage/shared';
 import { fileModifiedTs, keepFilesModifiedSince, normalizeModelName, runWithConcurrency, resolveProjectFields, type ProjectFields } from './utils.js';
+import { getSharedScanCache, type CachedCodexUsageEvent, type ScanCache } from '../scan-cache.js';
 
 const FILE_CONCURRENCY = 16;
 const MAX_LINE_BYTES = 64 * 1024 * 1024; // 64 MB
@@ -116,6 +117,7 @@ export async function scanCodexDates(
   targetDates: string[],
   codexDir?: string,
   projectAliases?: Record<string, string>,
+  cacheOverride?: ScanCache,
 ): Promise<Map<string, IngestBreakdown[]>> {
   const targetDateSet = new Set(targetDates);
   const groupedByDate = new Map<string, Map<string, IngestBreakdown>>();
@@ -129,21 +131,38 @@ export async function scanCodexDates(
     return new Map([...targetDateSet].map((targetDate) => [targetDate, []]));
   }
 
+  const cache = cacheOverride ?? await getSharedScanCache();
+
   // 文件并发解析、按稳定路径顺序合并：既保留扫描速度，也让 fork 重放的
   // first-wins 归属不受异步完成顺序影响。
-  const eventsByFile: CodexUsageEvent[][] = Array.from({ length: sessionFiles.length }, () => []);
+  const eventsByFile: CachedCodexUsageEvent[][] = Array.from({ length: sessionFiles.length }, () => []);
   await runWithConcurrency(sessionFiles, FILE_CONCURRENCY, async (filePath, index) => {
-    eventsByFile[index] = await processCodexFile(filePath, projectAliases, serviceTier);
+    const st = await stat(filePath).catch(() => null);
+    if (st) {
+      const cached = cache.getCodexUsage(filePath, st.mtimeMs, st.size, serviceTier);
+      if (cached) {
+        eventsByFile[index] = cached;
+        return;
+      }
+    }
+    const events = await processCodexFile(filePath, serviceTier, st ? new Date(st.mtimeMs) : null);
+    eventsByFile[index] = events;
+    if (st) {
+      cache.setCodexUsage(filePath, st.mtimeMs, st.size, serviceTier, events);
+    }
   });
 
   // 跨文件去重，但 key 必须带 session/fork scope；纯 token 数值全局去重会误杀独立会话。
   const globalSeenSigs = new Set<string>();
   for (const events of eventsByFile) {
-    for (const event of events) {
-      if (globalSeenSigs.has(event.signature)) continue;
-      globalSeenSigs.add(event.signature);
-      if (!targetDateSet.has(event.usageDate)) continue;
-      mergeCodexEvent(groupedByDate, event);
+    for (const cachedEvent of events) {
+      if (globalSeenSigs.has(cachedEvent.signature)) continue;
+      globalSeenSigs.add(cachedEvent.signature);
+      if (!targetDateSet.has(cachedEvent.usageDate)) continue;
+      const projectFields: ProjectFields = cachedEvent.project === 'unknown'
+        ? { project: 'unknown', projectDisplay: 'unknown' }
+        : resolveProjectFields(cachedEvent.project, projectAliases);
+      mergeCodexEvent(groupedByDate, { ...cachedEvent, projectFields });
     }
   }
 
@@ -311,51 +330,76 @@ function bridgeUnreportedRequests(
     .filter((req) => totalsSum(req.tokens) > 0);
 }
 
-/** 流式逐行读取单个 Codex JSONL / JSONL.ZST 文件 */
-async function processCodexFile(
+export interface CodexUsageLineParser {
+  feedLine(line: string): void;
+  finish(): CachedCodexUsageEvent[];
+}
+
+export function createCodexUsageLineParser(
   filePath: string,
-  projectAliases: Record<string, string> | undefined,
   defaultServiceTier: CodexServiceTier,
-): Promise<CodexUsageEvent[]> {
-  const events: CodexUsageEvent[] = [];
-  const opened = openCodexLineStream(filePath);
-  if (!opened) return events;
-  try {
-    const rl = createInterface({
-      input: opened.lineInput,
-      crlfDelay: Infinity,
+  fallbackTs: Date | null,
+): CodexUsageLineParser {
+  const events: CachedCodexUsageEvent[] = [];
+  const fileSessionId = basename(filePath).replace(/\.jsonl(?:\.zst)?$/, '');
+  const state: CodexFileState = {
+    baseModel: 'unknown',
+    currentModel: 'unknown',
+    serviceTier: defaultServiceTier,
+    projectFields: { project: 'unknown', projectDisplay: 'unknown' },
+    hasSessionWorkspace: false,
+    requestLedgerActive: false,
+    unreportedRequests: [],
+    waitingForChildTurn: false,
+    taskStartedTurnIds: new Set(),
+    childIsUserFork: false,
+  };
+
+  const pushEvent = (event: CodexUsageEvent | null): void => {
+    if (!event) return;
+    events.push({
+      usageDate: event.usageDate,
+      signature: event.signature,
+      model: event.model,
+      project: event.projectFields.project,
+      inputTokens: event.inputTokens,
+      cachedInputTokens: event.cachedInputTokens,
+      cacheWriteTokens: event.cacheWriteTokens,
+      outputTokens: event.outputTokens,
+      reasoningOutputTokens: event.reasoningOutputTokens,
+      ...(event.costUSD !== undefined ? { costUSD: event.costUSD } : {}),
+      ...(event.pricingVersion !== undefined ? { pricingVersion: event.pricingVersion } : {}),
     });
+  };
 
-    const fileSessionId = basename(filePath).replace(/\.jsonl(?:\.zst)?$/, '');
-    const fallbackTs = await fileModifiedTs(filePath);
-    const state: CodexFileState = {
-      baseModel: 'unknown',
-      currentModel: 'unknown',
-      serviceTier: defaultServiceTier,
-      projectFields: { project: 'unknown', projectDisplay: 'unknown' },
-      hasSessionWorkspace: false,
-      requestLedgerActive: false,
-      unreportedRequests: [],
-      waitingForChildTurn: false,
-      taskStartedTurnIds: new Set(),
-      childIsUserFork: false,
-    };
+  return {
+    feedLine(line: string): void {
+      if (!line) return;
 
-    for await (const line of rl) {
-      if (!line) continue;
+      // 快筛跳过 response_item / 大段工具输出等与 token 计费无关的行，避免无效 JSON.parse
+      if (
+        !line.includes('"token_count"')
+        && !line.includes('"token_usage_record"')
+        && !line.includes('"turn_context"')
+        && !line.includes('"session_meta"')
+        && !line.includes('"thread_settings_applied"')
+        && !(state.waitingForChildTurn && line.includes('"task_started"'))
+      ) {
+        return;
+      }
 
       // 大行保护
-      if (Buffer.byteLength(line) > MAX_LINE_BYTES) continue;
+      if (Buffer.byteLength(line) > MAX_LINE_BYTES) return;
 
       let record: CodexRecord;
       try {
         record = JSON.parse(line);
       } catch {
-        continue;
+        return;
       }
 
       const payload = record.payload;
-      if (!payload) continue;
+      if (!payload) return;
       const payloadModel = extractCodexModel(payload);
       const isTokenCount = record.type === 'event_msg' && payload.type === 'token_count';
       const isThreadSettings = record.type === 'event_msg' && payload.type === 'thread_settings_applied';
@@ -382,7 +426,7 @@ async function processCodexFile(
             state.serviceTier = parseCodexServiceTier(payload.thread_settings.service_tier);
           }
           if (isTokenCount) rememberInheritedBaseline(state, payload.info);
-          continue;
+          return;
         }
       }
 
@@ -406,10 +450,10 @@ async function processCodexFile(
           }
         }
         if (payload.cwd) {
-          state.projectFields = resolveProjectFields(payload.cwd, projectAliases);
+          state.projectFields = resolveProjectFields(payload.cwd);
           state.hasSessionWorkspace = true;
         }
-        continue;
+        return;
       }
 
       if (record.type === 'turn_context') {
@@ -418,9 +462,9 @@ async function processCodexFile(
           setCodexModel(state, payloadModel);
         }
         if (payload.cwd && !state.hasSessionWorkspace) {
-          state.projectFields = resolveProjectFields(payload.cwd, projectAliases);
+          state.projectFields = resolveProjectFields(payload.cwd);
         }
-        continue;
+        return;
       }
 
       if (isThreadSettings) {
@@ -430,18 +474,18 @@ async function processCodexFile(
             state.currentModel = applyCodexServiceTier(state.baseModel, state.serviceTier);
           }
         }
-        continue;
+        return;
       }
 
       // Codex request ledger (`token_usage_record`): captures per-request spending
       // including compaction/interrupted turns that `token_count` snapshots can omit.
       if (record.type === 'token_usage_record') {
-        if (!payload.usage) continue;
+        if (!payload.usage) return;
         if (payloadModel && payloadModel !== '<synthetic>') {
           setCodexModel(state, payloadModel);
         }
         const ts = parseTimestamp(record.timestamp) ?? fallbackTs;
-        if (!ts) continue;
+        if (!ts) return;
         const usageDate = toDateKey(ts);
         const tokens = totalsFromUsage(payload.usage);
         const responseId = typeof payload.response_id === 'string' ? payload.response_id.trim() : '';
@@ -456,29 +500,27 @@ async function processCodexFile(
               ? totalsAdd(state.previousTotals, pending.tokens)
               : pending.tokens;
             const pendingSig = `codex|${dedupScope}|unreported|${pending.model}|${pending.ts.getTime()}|${idx}|${pending.tokens.input}|${pending.tokens.cached}|${pending.tokens.cacheWrite}|${pending.tokens.output}|${pending.tokens.reasoning}`;
-            const pendingEvent = buildCodexUsageEvent(
+            pushEvent(buildCodexUsageEvent(
               pending.tokens,
               pending.model,
               pending.projectFields,
               pending.ts,
               pending.usageDate,
               pendingSig,
-            );
-            if (pendingEvent) events.push(pendingEvent);
+            ));
           }
           state.unreportedRequests = [];
           state.previousTotals = state.previousTotals
             ? totalsAdd(state.previousTotals, tokens)
             : tokens;
-          const event = buildCodexUsageEvent(
+          pushEvent(buildCodexUsageEvent(
             tokens,
             state.currentModel,
             state.projectFields,
             ts,
             usageDate,
             `codex|${dedupScope}|resp|${responseId}`,
-          );
-          if (event) events.push(event);
+          ));
         } else {
           state.requestLedgerActive = false;
           state.unreportedRequests.push({
@@ -489,18 +531,18 @@ async function processCodexFile(
             tokens,
           });
         }
-        continue;
+        return;
       }
 
-      if (!isTokenCount) continue;
+      if (!isTokenCount) return;
       const info = payload.info;
-      if (!info?.total_token_usage && !info?.last_token_usage) continue;
+      if (!info?.total_token_usage && !info?.last_token_usage) return;
 
       if (payloadModel && payloadModel !== '<synthetic>') {
         setCodexModel(state, payloadModel);
       }
       const ts = parseTimestamp(record.timestamp) ?? fallbackTs;
-      if (!ts) continue;
+      if (!ts) return;
       const usageDate = toDateKey(ts);
 
       const total = info.total_token_usage ? totalsFromUsage(info.total_token_usage) : undefined;
@@ -513,21 +555,21 @@ async function processCodexFile(
           state.previousTotals = total;
           state.unreportedRequests = [];
         }
-        continue;
+        return;
       }
 
-      if (shouldSkipInheritedSnapshot(state, info.total_token_usage, total)) continue;
+      if (shouldSkipInheritedSnapshot(state, info.total_token_usage, total)) return;
       state.inheritedBaseline = undefined;
       state.inheritedReportedTotal = undefined;
 
       const previous = state.previousTotals;
       const pending = state.unreportedRequests;
       const parsed = resolveCodexIncrement(total, last, previous);
-      if (!parsed) continue;
+      if (!parsed) return;
       if (!parsed.tokens) {
         state.previousTotals = parsed.nextTotals;
         state.unreportedRequests = [];
-        continue;
+        return;
       }
       const { tokens, nextTotals } = parsed;
       const dedupScope = dedupScopeOf(state, fileSessionId);
@@ -539,15 +581,14 @@ async function processCodexFile(
         : [];
       for (const [idx, req] of bridged.entries()) {
         const bridgedSig = `codex|${dedupScope}|bridged|${req.model}|${req.ts.getTime()}|${idx}|${req.tokens.input}|${req.tokens.cached}|${req.tokens.cacheWrite}|${req.tokens.output}|${req.tokens.reasoning}`;
-        const bridgedEvent = buildCodexUsageEvent(
+        pushEvent(buildCodexUsageEvent(
           req.tokens,
           req.model,
           req.projectFields,
           req.ts,
           req.usageDate,
           bridgedSig,
-        );
-        if (bridgedEvent) events.push(bridgedEvent);
+        ));
       }
 
       const signature = total
@@ -566,18 +607,42 @@ async function processCodexFile(
           state.previousTotals = nextTotals;
           state.unreportedRequests = [];
         }
-        continue;
+        return;
       }
       state.previousTotals = nextTotals;
       state.unreportedRequests = [];
-      events.push(event);
+      pushEvent(event);
+    },
+    finish(): CachedCodexUsageEvent[] {
+      return events;
+    },
+  };
+}
+
+/** 流式逐行读取单个 Codex JSONL / JSONL.ZST 文件 */
+async function processCodexFile(
+  filePath: string,
+  defaultServiceTier: CodexServiceTier,
+  knownFallbackTs?: Date | null,
+): Promise<CachedCodexUsageEvent[]> {
+  const opened = openCodexLineStream(filePath);
+  if (!opened) return [];
+  const fallbackTs = knownFallbackTs !== undefined ? knownFallbackTs : await fileModifiedTs(filePath);
+  const parser = createCodexUsageLineParser(filePath, defaultServiceTier, fallbackTs);
+  try {
+    const rl = createInterface({
+      input: opened.lineInput,
+      crlfDelay: Infinity,
+    });
+    for await (const line of rl) {
+      parser.feedLine(line);
     }
   } catch {
     // 文件在扫描期间被移动、归档或损坏时跳过该文件。
   } finally {
     opened.cleanup();
   }
-  return events;
+  return parser.finish();
 }
 
 function mergeCodexEvent(
@@ -811,7 +876,7 @@ export async function collectCodexSessionFiles(baseDir: string): Promise<string[
   return [...activePaths, ...archivedPaths];
 }
 
-async function detectCodexServiceTier(baseDir: string): Promise<CodexServiceTier> {
+export async function detectCodexServiceTier(baseDir: string): Promise<CodexServiceTier> {
   let config = '';
   try {
     config = await readFile(join(baseDir, 'config.toml'), 'utf-8');

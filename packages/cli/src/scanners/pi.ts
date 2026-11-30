@@ -8,6 +8,7 @@ import {
   projectFromPath,
   resolveProjectFields,
   walkFiles,
+  keepFilesModifiedSince,
   fileModifiedTs,
   inferProviderFromModel,
   initDateMap,
@@ -58,7 +59,8 @@ export async function scanPiDates(
 ): Promise<Map<string, IngestBreakdown[]>> {
   const dates = new Set(targetDates);
   const sessionDirs = baseDir ? [baseDir] : getSessionDirs();
-  const files = [...new Set((await Promise.all(sessionDirs.map(dir => walkFiles(dir, '.jsonl')))).flat())];
+  const allFiles = [...new Set((await Promise.all(sessionDirs.map(dir => walkFiles(dir, '.jsonl')))).flat())];
+  const files = await keepFilesModifiedSince(allFiles, dates, filePath => filePath);
   if (files.length === 0) return emptyResult(dates);
 
   const grouped = initDateMap(dates);

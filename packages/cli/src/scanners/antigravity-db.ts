@@ -1,14 +1,15 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { open, stat } from 'node:fs/promises';
 import { basename } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseTs } from './utils.js';
 
 // Wire fields and deduplication behavior adapted from VibeCafé/vibe-usage,
 // src/parsers/antigravity-db.js and antigravity.js, MIT (2026 VibeCafé).
 // Only usage, model, timestamp and workspace metadata are selected.
 type Fields = Map<number, Array<number | bigint | Buffer>>;
-type SqliteRow = { kind: string; idx: number; value: string };
+type SqliteRow = { kind: string; idx: number; value: Uint8Array | string | null };
 interface SqliteDatabase {
   prepare(sql: string): { all(): unknown[] };
   exec(sql: string): void;
@@ -17,6 +18,8 @@ interface SqliteDatabase {
 interface SqliteModule {
   DatabaseSync: new (path: string, options: { readOnly: boolean }) => SqliteDatabase;
 }
+
+const IMMUTABLE_IDLE_MS = 60_000;
 
 export interface AntigravityUsage {
   input: number;
@@ -332,6 +335,44 @@ export function deduplicateAntigravityUsage(records: AntigravityUsage[]): Antigr
   return [...groups].map(group => group.record);
 }
 
+/**
+ * Idle checkpointed WAL databases (header write/read version == 2, empty or absent -wal,
+ * and untouched for > 60s) can be opened with `?mode=ro&immutable=1`. This prevents
+ * SQLite from creating/touching `-shm` files on every scan (which otherwise triggers
+ * real-time AV scans across hundreds of closed conversation DBs).
+ * Rollback-journal DBs and active/non-empty WAL DBs always use normal read-only opens.
+ */
+async function canOpenImmutableWal(path: string): Promise<boolean> {
+  try {
+    const dbStat = await stat(path);
+    if (dbStat.size < 20) return false;
+    const fh = await open(path, 'r');
+    let isWal = false;
+    try {
+      const header = Buffer.alloc(20);
+      const { bytesRead } = await fh.read(header, 0, 20, 0);
+      isWal = bytesRead === 20 && (header[18] === 2 || header[19] === 2);
+    } finally {
+      await fh.close();
+    }
+    if (!isWal) return false;
+
+    const walStat = await stat(`${path}-wal`).catch(() => null);
+    if (walStat && walStat.size > 0) return false;
+
+    const lastWriteMs = Math.max(dbStat.mtimeMs, walStat?.mtimeMs ?? 0);
+    return Date.now() - lastWriteMs > IMMUTABLE_IDLE_MS;
+  } catch {
+    return false;
+  }
+}
+
+function rowToBuffer(value: Uint8Array | string | null): Buffer | null {
+  if (!value) return null;
+  if (typeof value === 'string') return value.length > 0 ? Buffer.from(value, 'hex') : null;
+  return value.byteLength > 0 ? Buffer.from(value.buffer, value.byteOffset, value.byteLength) : null;
+}
+
 async function sqliteRows(path: string): Promise<SqliteRow[]> {
   sqliteModule ??= (async () => {
     try {
@@ -342,28 +383,35 @@ async function sqliteRows(path: string): Promise<SqliteRow[]> {
     }
   })();
   const runtime = await sqliteModule;
-  const tableQueries = {
-    gen_metadata: "SELECT 'gen' AS kind, idx, hex(data) AS value FROM gen_metadata ORDER BY idx",
-    steps: "SELECT 'step' AS kind, idx, hex(metadata) AS value FROM steps WHERE metadata IS NOT NULL ORDER BY idx",
-    trajectory_metadata_blob: "SELECT 'workspace' AS kind, 0 AS idx, hex(data) AS value FROM trajectory_metadata_blob LIMIT 1",
+  const nativeTableQueries = {
+    gen_metadata: "SELECT 'gen' AS kind, idx, data AS value FROM gen_metadata ORDER BY idx",
+    steps: "SELECT 'step' AS kind, idx, metadata AS value FROM steps WHERE metadata IS NOT NULL ORDER BY idx",
+    trajectory_metadata_blob: "SELECT 'workspace' AS kind, 0 AS idx, data AS value FROM trajectory_metadata_blob LIMIT 1",
   };
   if (runtime) {
-    const db = new runtime.DatabaseSync(path, { readOnly: true });
+    const immutable = await canOpenImmutableWal(path);
+    const target = immutable ? `${pathToFileURL(path).href}?mode=ro&immutable=1` : path;
+    const db = new runtime.DatabaseSync(target, { readOnly: true });
     try {
-      db.exec('PRAGMA busy_timeout = 2000; BEGIN');
+      if (!immutable) db.exec('PRAGMA busy_timeout = 2000; BEGIN');
       const names = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map(row => row.name));
       if (!names.has('steps') && !names.has('gen_metadata')) throw new Error('Unrecognized Antigravity schema');
-      return Object.entries(tableQueries).filter(([table]) => names.has(table)).flatMap(([, query]) => db.prepare(query).all() as SqliteRow[]);
+      return Object.entries(nativeTableQueries).filter(([table]) => names.has(table)).flatMap(([, query]) => db.prepare(query).all() as SqliteRow[]);
     } finally {
       db.close();
     }
   }
+  const hexTableQueries = {
+    gen_metadata: "SELECT 'gen' AS kind, idx, hex(data) AS value FROM gen_metadata ORDER BY idx",
+    steps: "SELECT 'step' AS kind, idx, hex(metadata) AS value FROM steps WHERE metadata IS NOT NULL ORDER BY idx",
+    trajectory_metadata_blob: "SELECT 'workspace' AS kind, 0 AS idx, hex(data) AS value FROM trajectory_metadata_blob LIMIT 1",
+  };
   const output = await new Promise<string>((resolve, reject) => execFile('sqlite3', ['-readonly', '-json', path,
     "SELECT name FROM sqlite_master WHERE type='table'"], { encoding: 'utf8', timeout: 5000 },
   (error, stdout) => error ? reject(error) : resolve(stdout)));
   const names = new Set((JSON.parse(output || '[]') as Array<{ name: string }>).map(row => row.name));
   if (!names.has('steps') && !names.has('gen_metadata')) throw new Error('Unrecognized Antigravity schema');
-  const queries = Object.entries(tableQueries).filter(([table]) => names.has(table)).map(([, query]) => `SELECT * FROM (${query})`);
+  const queries = Object.entries(hexTableQueries).filter(([table]) => names.has(table)).map(([, query]) => `SELECT * FROM (${query})`);
   const rows = await new Promise<string>((resolve, reject) => execFile('sqlite3', ['-readonly', '-json', '-cmd', '.timeout 2000', path,
     `BEGIN; ${queries.join(' UNION ALL ')}; ROLLBACK;`],
   { encoding: 'utf8', timeout: 15000, maxBuffer: 256 * 1024 * 1024 },
@@ -375,22 +423,45 @@ export async function readAntigravityConversation(path: string): Promise<Antigra
   const rows = await sqliteRows(path);
   // Workspace labels and later rows can change after copying a database. An
   // exact usage-carrier copy keeps its identity independently of either.
-  const fingerprints = new Map(rows.filter(row => row.kind !== 'workspace').map(row => [
-    `${row.kind}:${row.idx}`, createHash('sha256').update(JSON.stringify(row)).digest('hex'),
-  ]));
+  // Compute SHA-256 lazily on raw binary bytes only for rows that emit usage.
+  const rawBuffers = new Map<string, Buffer>();
+  const fingerprints = new Map<string, string>();
+  const getFingerprint = (kind: string, idx: string): string => {
+    const key = `${kind}:${idx}`;
+    let fp = fingerprints.get(key);
+    if (!fp) {
+      const buf = rawBuffers.get(key);
+      fp = createHash('sha256')
+        .update(kind)
+        .update(':')
+        .update(idx)
+        .update(':')
+        .update(buf ?? Buffer.alloc(0))
+        .digest('hex');
+      fingerprints.set(key, fp);
+    }
+    return fp;
+  };
   const sessionId = basename(path, '.db');
   const withSource = (record: AntigravityUsage): AntigravityUsage => {
     const position = record.fallbackId.slice(sessionId.length + 1);
     const [kind, idx, ...attempt] = position.split(':');
     return { ...record, identityScope: sessionId,
-      sourceId: `${fingerprints.get(`${kind}:${idx}`)}:${attempt.join(':')}` };
+      sourceId: `${getFingerprint(kind!, idx!)}:${attempt.join(':')}` };
   };
   const steps = new Map<number, { timestamp: Date | null; model: string; modelId?: number; fields: Fields }>();
+  const genRows: Array<{ idx: number; buffer: Buffer }> = [];
   const learnedModels = new Map<number, string | null>();
   let project = 'unknown';
   for (const row of rows) {
-    if (!row.value) continue;
-    const fields = decodeAntigravityMessage(Buffer.from(row.value, 'hex'));
+    const buf = rowToBuffer(row.value);
+    if (!buf) continue;
+    if (row.kind !== 'workspace') rawBuffers.set(`${row.kind}:${row.idx}`, buf);
+    if (row.kind === 'gen') {
+      genRows.push({ idx: row.idx, buffer: buf });
+      continue;
+    }
+    const fields = decodeAntigravityMessage(buf);
     if (row.kind === 'step') {
       const modelInfo = message(fields, 24);
       const modelId = number(modelInfo, 1);
@@ -411,8 +482,8 @@ export async function readAntigravityConversation(path: string): Promise<Antigra
   }
   const records: AntigravityUsage[] = [];
   const generatorSlots = new Map<string, number>();
-  for (const row of rows.filter(row => row.kind === 'gen' && row.value)) {
-    const chat = message(decodeAntigravityMessage(Buffer.from(row.value, 'hex')), 1);
+  for (const row of genRows) {
+    const chat = message(decodeAntigravityMessage(row.buffer), 1);
     const step = steps.get(row.idx);
     const genModelId = number(chat, 3) || step?.modelId;
     const model = callModel(text(chat, 21), text(chat, 19), step?.model ?? 'unknown');

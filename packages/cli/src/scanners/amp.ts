@@ -6,6 +6,7 @@ import {
   parseTs,
   dateKey,
   walkFiles,
+  keepFilesModifiedSince,
   fileModifiedTs,
   inferProviderFromModel,
   initDateMap,
@@ -90,9 +91,10 @@ export async function scanAmpDates(
   _projectAliases?: Record<string, string>,
 ): Promise<Map<string, IngestBreakdown[]>> {
   const dates = new Set(targetDates);
-  const files = (await walkFiles(resolveAmpDir(baseDir), '.json')).filter(file =>
+  const allFiles = (await walkFiles(resolveAmpDir(baseDir), '.json')).filter(file =>
     basename(file).startsWith('T-'),
   );
+  const files = await keepFilesModifiedSince(allFiles, dates, filePath => filePath);
   if (files.length === 0) return emptyResult(dates);
 
   const grouped = initDateMap(dates);

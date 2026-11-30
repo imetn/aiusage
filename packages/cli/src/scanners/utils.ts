@@ -129,6 +129,16 @@ export function normalizeModelName(name: string): string {
 }
 
 /**
+ * 计算按日期窗口过滤文件的 mtime 下界（留 24h 余量覆盖时区差）。
+ * 未指定目标日期时返回 undefined（不过滤）。
+ */
+export function modifiedSinceCutoffMs(targetDates: Iterable<string> | undefined): number | undefined {
+  const dates = targetDates ? [...targetDates].sort() : [];
+  if (dates.length === 0) return undefined;
+  return Date.parse(`${dates[0]}T00:00:00Z`) - 24 * 60 * 60 * 1000;
+}
+
+/**
  * 文件最后写入早于最早目标日期时不可能含目标日记录，跳过以免每次同步读遍全部历史；
  * 留一天余量覆盖时区差。未指定日期时原样返回。
  */
@@ -137,9 +147,8 @@ export async function keepFilesModifiedSince<T>(
   targetDates: Iterable<string> | undefined,
   pathOf: (item: T) => string,
 ): Promise<T[]> {
-  const dates = targetDates ? [...targetDates].sort() : [];
-  if (dates.length === 0) return items;
-  const cutoff = Date.parse(`${dates[0]}T00:00:00Z`) - 24 * 60 * 60 * 1000;
+  const cutoff = modifiedSinceCutoffMs(targetDates);
+  if (cutoff === undefined) return items;
   const keep = await Promise.all(items.map(async item => {
     try {
       return (await stat(pathOf(item))).mtimeMs >= cutoff;
