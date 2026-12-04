@@ -344,6 +344,47 @@ describe('Claude data directory discovery', () => {
 });
 
 describe('stats-cache safety', () => {
+  it('strips claude/ gateway prefix and [1m] context suffix to normalize provider and model', async () => {
+    const projectDir = join(tmpDir, 'projects', 'gw-proj');
+    await mkdir(projectDir, { recursive: true });
+    await writeFile(join(projectDir, 'sess.jsonl'), [
+      JSON.stringify({
+        timestamp: '2026-12-02T12:00:00Z',
+        cwd: '/Users/dev/gw-proj',
+        sessionId: 'sess-1',
+        message: {
+          id: 'msg-gw-1',
+          model: 'claude/claude-opus-5-5',
+          usage: { input_tokens: 100, cache_read_input_tokens: 2000, cache_creation_input_tokens: 500, output_tokens: 80 },
+        },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-02T12:01:00Z',
+        cwd: '/Users/dev/gw-proj',
+        sessionId: 'sess-1',
+        message: {
+          id: 'msg-gw-2',
+          model: 'claude/claude-opus-5-5[1m]',
+          usage: { input_tokens: 50, cache_read_input_tokens: 1000, output_tokens: 40 },
+        },
+      }),
+    ].join('\n'));
+
+    const result = await scanClaudeDates(['2026-12-02'], join(tmpDir, 'projects'));
+    expect(result.get('2026-12-02')).toEqual([
+      expect.objectContaining({
+        provider: 'anthropic',
+        product: 'claude-code',
+        model: 'claude-opus-5-5',
+        eventCount: 2,
+        inputTokens: 150,
+        cachedInputTokens: 3000,
+        cacheWriteTokens: 500,
+        outputTokens: 120,
+      }),
+    ]);
+  });
+
   it('does not fabricate per-model input/output from aggregate stats-cache data', async () => {
     await writeFile(join(tmpDir, 'stats-cache.json'), JSON.stringify({
       dailyModelTokens: [

@@ -29,7 +29,11 @@ export interface AntigravityUsage {
   reasoning: number;
   model: string;
   modelId?: number;
+  /** 2 = authoritative model on this record; 1 = same-index step fallback on gen_metadata. */
+  modelPriority?: 1 | 2;
   timestamp: Date | null;
+  /** 2 = authoritative per-call clock (step or gen chat.9.4); 1 = same-index step fallback on gen_metadata. */
+  timestampPriority?: 1 | 2;
   responseId: string;
   providerMessageId: string;
   messageId: string;
@@ -187,7 +191,14 @@ function message(fields: Fields, field: number): Fields {
 }
 function clock(fields: Fields): Date | null {
   const seconds = number(fields, 1);
-  return seconds ? parseTs(seconds) : null;
+  if (!seconds) return null;
+  const base = parseTs(seconds);
+  if (!base) return null;
+  const nanos = number(fields, 2);
+  if (nanos && nanos > 0 && nanos < 1_000_000_000) {
+    return new Date(base.getTime() + Math.floor(nanos / 1_000_000));
+  }
+  return base;
 }
 
 export function normalizeAntigravityModel(raw: string): string {
@@ -213,7 +224,13 @@ function callModel(display: string, response: string, stepModel: string): string
   return normalizeAntigravityModel(concrete ?? candidates[0] ?? '');
 }
 
-function usage(fields: Fields, model: string, timestamp: Date | null, fallbackId: string): AntigravityUsage | null {
+function usage(
+  fields: Fields,
+  model: string,
+  timestamp: Date | null,
+  fallbackId: string,
+  options: { modelPriority?: 1 | 2; timestampPriority?: 1 | 2; fallbackModel?: string; fallbackModelId?: number } = {},
+): AntigravityUsage | null {
   const input = number(fields, 2) ?? 0;
   const cached = number(fields, 5) ?? 0;
   const cacheWrite = number(fields, 4) ?? 0;
@@ -223,21 +240,46 @@ function usage(fields: Fields, model: string, timestamp: Date | null, fallbackId
   const output = visible === undefined ? Math.max(0, totalOutput - reportedReasoning) : Math.min(visible, totalOutput);
   const reasoning = totalOutput - output;
   if (input + cached + cacheWrite + totalOutput === 0) return null;
-  const modelId = number(fields, 1);
-  if (model === 'unknown' && modelId) model = ANTIGRAVITY_MODEL_IDS[modelId] ?? `antigravity-model-${modelId}`;
+  const ownModelId = number(fields, 1);
+  let resolvedModel = model;
+  let resolvedModelId = ownModelId;
+  let modelPriority: 1 | 2 | undefined = options.modelPriority;
+  if (unresolvedModel(resolvedModel) && resolvedModelId) {
+    resolvedModel = ANTIGRAVITY_MODEL_IDS[resolvedModelId] ?? `antigravity-model-${resolvedModelId}`;
+    modelPriority = 2;
+  } else if (unresolvedModel(resolvedModel) && options.fallbackModel && !unresolvedModel(options.fallbackModel)) {
+    resolvedModel = options.fallbackModel;
+    resolvedModelId = resolvedModelId ?? options.fallbackModelId;
+    modelPriority = 1;
+  } else if (resolvedModel === 'unknown' && options.fallbackModelId) {
+    resolvedModelId = options.fallbackModelId;
+    resolvedModel = ANTIGRAVITY_MODEL_IDS[resolvedModelId] ?? `antigravity-model-${resolvedModelId}`;
+    modelPriority = 1;
+  }
+  const timestampPriority = timestamp ? (options.timestampPriority ?? 2) : undefined;
   return {
-    input, cached, cacheWrite, output, reasoning, model,
-    ...(modelId ? { modelId } : {}),
-    timestamp, fallbackId,
+    input, cached, cacheWrite, output, reasoning, model: resolvedModel,
+    ...(resolvedModelId ? { modelId: resolvedModelId } : {}),
+    ...(modelPriority ? { modelPriority } : {}),
+    timestamp,
+    ...(timestampPriority ? { timestampPriority } : {}),
+    fallbackId,
     responseId: text(fields, 11), providerMessageId: text(fields, 12), messageId: text(fields, 7),
   };
 }
 
-function retries(fields: Fields, field: number, model: string, timestamp: Date | null, fallbackId: string): AntigravityUsage[] {
+function retries(
+  fields: Fields,
+  field: number,
+  model: string,
+  timestamp: Date | null,
+  fallbackId: string,
+  options: { modelPriority?: 1 | 2; timestampPriority?: 1 | 2; fallbackModel?: string; fallbackModelId?: number } = {},
+): AntigravityUsage[] {
   const out: AntigravityUsage[] = [];
   for (const [index, buffer] of (fields.get(field) ?? []).entries()) {
     if (!Buffer.isBuffer(buffer)) continue;
-    const attempt = usage(message(decodeAntigravityMessage(buffer), 2), model, timestamp, `${fallbackId}:retry:${index}`);
+    const attempt = usage(message(decodeAntigravityMessage(buffer), 2), model, timestamp, `${fallbackId}:retry:${index}`, options);
     if (attempt) out.push(attempt);
   }
   return out;
@@ -257,8 +299,25 @@ function score(record: AntigravityUsage): number {
 }
 function richer(left: AntigravityUsage, right: AntigravityUsage): AntigravityUsage {
   const [rich, other] = score(right) > score(left) ? [right, left] : [left, right];
-  return { ...rich, timestamp: rich.timestamp ?? other.timestamp,
-    model: unresolvedModel(rich.model) && !unresolvedModel(other.model) ? other.model : rich.model,
+  const richTsPrio = rich.timestamp ? (rich.timestampPriority ?? 2) : 0;
+  const otherTsPrio = other.timestamp ? (other.timestampPriority ?? 2) : 0;
+  const tsSource = otherTsPrio > richTsPrio ? other : rich;
+
+  const richModelConcrete = !unresolvedModel(rich.model);
+  const otherModelConcrete = !unresolvedModel(other.model);
+  const richModelPrio = richModelConcrete ? (rich.modelPriority ?? 2) : 0;
+  const otherModelPrio = otherModelConcrete ? (other.modelPriority ?? 2) : 0;
+  const modelSource = otherModelPrio > richModelPrio ? other : rich;
+
+  return {
+    ...rich,
+    timestamp: tsSource.timestamp ?? other.timestamp,
+    ...(tsSource.timestampPriority ? { timestampPriority: tsSource.timestampPriority } : {}),
+    model: modelSource.model,
+    ...(modelSource.modelId !== undefined
+      ? { modelId: modelSource.modelId }
+      : (other.modelId !== undefined ? { modelId: other.modelId } : {})),
+    ...(modelSource.modelPriority ? { modelPriority: modelSource.modelPriority } : {}),
     responseId: rich.responseId || other.responseId,
     providerMessageId: rich.providerMessageId || other.providerMessageId,
     messageId: rich.messageId || other.messageId,
@@ -470,7 +529,7 @@ export async function readAntigravityConversation(path: string): Promise<Antigra
       if (modelId && isConcreteAntigravityModel(normalized)) {
         rememberAntigravityModel(learnedModels, modelId, normalized);
       }
-      steps.set(row.idx, { fields, timestamp: clock(message(fields, 1)) ?? clock(message(fields, 8)),
+      steps.set(row.idx, { fields, timestamp: clock(message(fields, 8)) ?? clock(message(fields, 1)),
         modelId,
         model: normalized || (modelId ? (ANTIGRAVITY_MODEL_IDS[modelId] ?? `antigravity-model-${modelId}`) : 'unknown') });
     } else if (row.kind === 'workspace') {
@@ -485,25 +544,37 @@ export async function readAntigravityConversation(path: string): Promise<Antigra
   for (const row of genRows) {
     const chat = message(decodeAntigravityMessage(row.buffer), 1);
     const step = steps.get(row.idx);
-    const genModelId = number(chat, 3) || step?.modelId;
-    const model = callModel(text(chat, 21), text(chat, 19), step?.model ?? 'unknown');
-    if (genModelId && isConcreteAntigravityModel(model)) {
-      rememberAntigravityModel(learnedModels, genModelId, model);
+    const ownGenModelId = number(chat, 3);
+    const ownModel = callModel(text(chat, 21), text(chat, 19), '');
+    if (ownGenModelId && isConcreteAntigravityModel(ownModel)) {
+      rememberAntigravityModel(learnedModels, ownGenModelId, ownModel);
     }
-    const timestamp = clock(message(message(chat, 9), 4)) ?? step?.timestamp ?? null;
+    const ownTimestamp = clock(message(message(chat, 9), 4));
+    const timestamp = ownTimestamp ?? step?.timestamp ?? null;
+    const timestampPriority: 1 | 2 | undefined = ownTimestamp ? 2 : (step?.timestamp ? 1 : undefined);
+    const usageOpts = {
+      modelPriority: (ownModel !== 'unknown' && !unresolvedModel(ownModel) ? 2 : undefined) as 1 | 2 | undefined,
+      timestampPriority,
+      fallbackModel: step?.model,
+      fallbackModelId: ownGenModelId ?? step?.modelId,
+    };
     const fallback = `${sessionId}:gen:${row.idx}`;
-    const record = usage(message(chat, 4), model, timestamp, fallback);
-    const attempts = [...(record ? [record] : []), ...retries(chat, 17, model, timestamp, fallback)];
+    const record = usage(message(chat, 4), ownModel, timestamp, fallback, usageOpts);
+    const attempts = [...(record ? [record] : []), ...retries(chat, 17, ownModel, timestamp, fallback, usageOpts)];
     for (const attempt of attempts) {
-      const enriched = !attempt.modelId && genModelId ? { ...attempt, modelId: genModelId } : attempt;
+      const enriched = !attempt.modelId && ownGenModelId ? { ...attempt, modelId: ownGenModelId } : attempt;
       generatorSlots.set(enriched.fallbackId, records.length);
       records.push(withSource(enriched));
     }
   }
   for (const [idx, { fields, model, modelId, timestamp }] of steps) {
     const fallback = `${sessionId}:step:${idx}`;
-    const current = usage(message(fields, 9), model, timestamp, fallback);
-    for (const rawRecord of [...(current ? [current] : []), ...retries(fields, 28, model, timestamp, fallback)]) {
+    const stepOpts = {
+      modelPriority: (model !== 'unknown' && !unresolvedModel(model) ? 2 : undefined) as 1 | 2 | undefined,
+      timestampPriority: (timestamp ? 2 : undefined) as 1 | 2 | undefined,
+    };
+    const current = usage(message(fields, 9), model, timestamp, fallback, stepOpts);
+    for (const rawRecord of [...(current ? [current] : []), ...retries(fields, 28, model, timestamp, fallback, stepOpts)]) {
       const record = !rawRecord.modelId && modelId ? { ...rawRecord, modelId } : rawRecord;
       const generatorIndex = generatorSlots.get(record.fallbackId.replace(`${sessionId}:step:`, `${sessionId}:gen:`));
       const generator = generatorIndex === undefined ? undefined : records[generatorIndex];

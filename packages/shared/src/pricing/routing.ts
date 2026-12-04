@@ -1,6 +1,6 @@
-const ROUTING_PREFIX_RE = /^(?:group\/(?:auto-)?|factory\/|auto\/|opensource\/|grok\/(?=grok[-.])|agy-cli\/)/i;
-const ROUTING_PROVIDERS = new Set(['group', 'factory', 'auto', 'opensource', 'grok', 'agy-cli']);
-const EFFORT_SUFFIX_RE = /:(?:none|low|medium|high|xhigh|max)$/i;
+const ROUTING_PREFIX_RE = /^(?:group\/(?:auto-)?|factory\/|auto\/|opensource\/|grok\/(?=grok[-.])|claude\/(?=claude[-.])|agy-cli\/|cursor\/|antigravity\/)/i;
+const ROUTING_PROVIDERS = new Set(['group', 'factory', 'auto', 'opensource', 'grok', 'claude', 'agy-cli', 'cursor', 'antigravity']);
+const EFFORT_SUFFIX_RE = /(?:\[\d+[km]\])?(?::(?:none|low|medium|high|xhigh|max))?$/i;
 
 /** 判断 provider 名是否只是网关/路由包装名而非真实模型供应商。 */
 export function isRoutingProvider(provider: string | undefined): boolean {
@@ -22,8 +22,8 @@ export function inferProviderFromModel(model: string, fallback: string): string 
 }
 
 /**
- * 剥离路由网关前缀（如 `group/auto-`、`group/`、`factory/`、`auto/`、`opensource/`、`grok/`）
- * 及末尾推理档位后缀（`:high` 等），还原标准模型 ID。
+ * 剥离路由网关前缀（如 `group/auto-`、`group/`、`factory/`、`auto/`、`opensource/`、`grok/`、`claude/`、`agy-cli/`、`cursor/`、`antigravity/`）
+ * 及末尾上下文/推理档位后缀（`[1m]`、`:high` 等），还原标准模型 ID。
  *
  * 非路由前缀（如 `model_api/experimental_0630`、`kimi-code/k3`）保持原样。
  */

@@ -170,7 +170,7 @@ function resolveAntigravityRateModel(model: string): string {
   if (/^gemini-3-flash-(?:agent(?:-[ab])?|[ab])$/.test(lower)) return 'gemini-3.5-flash';
   if (lower === 'gemini-pro-orchestrator-neon') return 'gemini-4-neon';
   if (lower === 'gemini-pro-orchestrator-g1-pro') return 'gemini-4-argon';
-  const base = lower.replace(/-(?:none|extra-low|low|medium|high|xhigh|max|tiered|control|thinking|agent|orchestrator)$/, '');
+  const base = lower.replace(/(?:-(?:none|extra-low|low|medium|high|xhigh|max|tiered|control|thinking|agent|orchestrator))+$/, '');
   if (base === 'gemini-3-flash') return 'gemini-3-flash-preview';
   return base;
 }

@@ -95,7 +95,8 @@ export function buildLaunchdPlist(
     `    <string>${escapeXml(nodePath)}</string>`,
     `    <string>${escapeXml(scriptPath)}</string>`,
     '    <string>sync</string>',
-    '    <string>--today</string>',
+    '    <string>--lookback</string>',
+    '    <string>1</string>',
     '  </array>',
     '  <key>StartInterval</key>',
     `  <integer>${intervalSeconds}</integer>`,
@@ -165,7 +166,7 @@ async function getLaunchdStatus(): Promise<ScheduleStatus> {
     // 提取 ProgramArguments 中的命令
     const argMatches = [...content.matchAll(/<string>([^<]+)<\/string>/g)].map(m => m[1]);
     const command = argMatches.length > 0 ? argMatches.join(' ') : undefined;
-    const includeToday = content.includes('--today');
+    const includeToday = content.includes('--today') || content.includes('--lookback');
     // 提取日志路径
     const logMatch = content.match(/<key>StandardOutPath<\/key>\s*<string>([^<]+)<\/string>/);
     const logPath = logMatch?.[1];
@@ -189,7 +190,7 @@ async function enableCron(intervalSeconds: number): Promise<ScheduleStatus> {
   const { nodePath, scriptPath } = resolveCommandPaths();
   const cronExpr = secondsToCron(intervalSeconds);
   const logPath = join(homedir(), '.aiusage', 'sync.log');
-  const cronLine = `${cronExpr} ${nodePath} ${scriptPath} sync --today >> ${logPath} 2>&1 ${CRON_MARKER}`;
+  const cronLine = `${cronExpr} ${nodePath} ${scriptPath} sync --lookback 1 >> ${logPath} 2>&1 ${CRON_MARKER}`;
 
   await mkdir(join(homedir(), '.aiusage'), { recursive: true });
 
@@ -241,7 +242,7 @@ async function getCronStatus(): Promise<ScheduleStatus> {
     const line = stdout.split('\n').find((l) => l.includes(CRON_MARKER));
     if (!line) return { enabled: false };
     const interval = cronToSeconds(line);
-    const includeToday = line.includes('--today');
+    const includeToday = line.includes('--today') || line.includes('--lookback');
     // cron 行格式: */5 * * * * /path/to/node /path/to/aiusage sync --today >> /log 2>&1 # marker
     const logMatch = line.match(/>>\s*(\S+)/);
     const logPath = logMatch?.[1];

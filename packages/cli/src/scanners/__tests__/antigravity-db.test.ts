@@ -178,6 +178,33 @@ describe('Antigravity SQLite conversations', () => {
     expect(await discoverAntigravityUsageDates(root)).toEqual(['2026-11-22', '2026-11-23']);
   });
 
+  it('prefers step completedAt and concrete model over mismatched gen_metadata same-index fallback', async () => {
+    const day1 = Date.parse('2026-11-28T10:00:00Z') / 1000;
+    const day3Start = Date.parse('2026-11-30T23:59:44Z') / 1000;
+    const day3Done = Date.parse('2026-12-01T00:00:08Z') / 1000;
+    const callUsage = proto([1, 1535], [2, 100], [3, 25], [5, 500], [11, 'resp-day3']);
+    // gen_metadata row idx=1 lacks its own clock and model strings, while steps idx=1 belongs to an unrelated earlier day/model.
+    const genRow = gen(callUsage, '', null);
+    const unrelatedStep1 = step(proto([2, 10], [3, 5], [11, 'resp-day1']), 'Gemini 4 Neon (High)', day1);
+    // Real matching step lives at a different index (idx=5) with field 8 completedAt (+ nanos) > field 1 createdAt.
+    const realStep5 = proto(
+      [9, callUsage],
+      [24, proto([1, 1535])],
+      [1, proto([1, day3Start])],
+      [8, proto([1, day3Done], [2, 191_000_000])],
+    );
+    const dbPath = await database(directory, 'mismatched-idx', [[1, genRow]], [[1, unrelatedStep1], [5, realStep5]]);
+    const conv = await readAntigravityConversation(dbPath);
+    const day3Record = conv.records.find(item => item.responseId === 'resp-day3');
+    expect(day3Record).toMatchObject({
+      model: 'gemini-4-neon-xhigh',
+      input: 100,
+      cached: 500,
+      output: 25,
+    });
+    expect(day3Record?.timestamp?.toISOString()).toBe('2026-12-01T00:00:08.191Z');
+  });
+
   it('uses same-index step clocks, retains step-only calls in mixed stores and counts retries once', async () => {
     const main = proto([2, 20], [3, 10], [9, 4], [11, 'response-main'], [7, 'turn-main']);
     const retry = proto([2, 3], [3, 2], [11, 'response-retry'], [7, 'turn-main']);

@@ -47,6 +47,7 @@ describe('schedule', () => {
     expect(plist).toContain('<key>LowPriorityIO</key>\n  <true/>');
     expect(plist).toContain('<key>Nice</key>\n  <integer>10</integer>');
     expect(plist).toContain('<integer>1800</integer>');
+    expect(plist).toContain('<string>--lookback</string>\n    <string>1</string>');
   });
 
   it('rotates sync.log only when exceeding the max byte threshold', async () => {

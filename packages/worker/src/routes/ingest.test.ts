@@ -43,6 +43,8 @@ describe('handleIngest legacy routed Claude Code cleanup', () => {
            event_count, input_tokens, output_tokens, estimated_cost_usd, cost_status, created_at, updated_at)
         VALUES
           ('dev-1', '2026-11-17', 'group', 'claude-code', 'cli', 'group/auto-claude-opus-5-5', 'proj', 'proj', 10, 100000, 50000, 0, 'unavailable', '2026-11-17', '2026-11-17'),
+          ('dev-1', '2026-11-17', 'claude', 'claude-code', 'cli', 'claude/claude-opus-5-5', 'unknown', 'unknown', 5, 50000, 20000, 0, 'unavailable', '2026-11-17', '2026-11-17'),
+          ('dev-1', '2026-11-17', 'google', 'antigravity', 'cli', 'gemini-4-neon-xhigh', 'stale-proj', 'stale-proj', 99, 999999, 10000, 10, 'estimated', '2026-11-17', '2026-11-17'),
           ('dev-1', '2026-11-17', 'openai', 'codex', 'cli', 'gpt-6.1-sol', 'proj', 'proj', 2, 10000, 1000, 0.03, 'exact', '2026-11-17', '2026-11-17');
       `);
 
@@ -99,6 +101,20 @@ describe('handleIngest legacy routed Claude Code cleanup', () => {
                 outputTokens: 100_000,
                 reasoningOutputTokens: 0,
               },
+              {
+                provider: 'google',
+                product: 'antigravity',
+                channel: 'cli',
+                model: 'gemini-4-neon-high',
+                project: 'proj',
+                projectDisplay: 'proj',
+                eventCount: 1,
+                inputTokens: 100_000,
+                cachedInputTokens: 0,
+                cacheWriteTokens: 0,
+                outputTokens: 10_000,
+                reasoningOutputTokens: 0,
+              },
             ],
           }],
         }),
@@ -108,8 +124,8 @@ describe('handleIngest legacy routed Claude Code cleanup', () => {
       expect(res.status).toBe(200);
       const body = await res.json<{ costSummary: Record<string, { estimatedCostUsd: number; costStatus: string }> }>();
       expect(body.costSummary['2026-11-17']).toEqual({
-        estimatedCostUsd: 3.2,
-        costStatus: 'exact',
+        estimatedCostUsd: 3.65,
+        costStatus: 'estimated',
       });
 
       const rows = db.prepare(`
@@ -121,6 +137,7 @@ describe('handleIngest legacy routed Claude Code cleanup', () => {
 
       expect(rows).toEqual([
         { provider: 'anthropic', product: 'claude-code', model: 'claude-opus-5-5', estimated_cost_usd: 2.4, cost_status: 'exact' },
+        { provider: 'google', product: 'antigravity', model: 'gemini-4-neon-high', estimated_cost_usd: 0.45, cost_status: 'estimated' },
         { provider: 'openai', product: 'codex', model: 'gpt-6.1-sol', estimated_cost_usd: 0.03, cost_status: 'exact' },
         { provider: 'xai', product: 'claude-code', model: 'grok-4.7', estimated_cost_usd: 0.8, cost_status: 'exact' },
       ]);

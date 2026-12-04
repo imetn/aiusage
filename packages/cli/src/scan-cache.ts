@@ -5,7 +5,7 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import { PRICING_VERSION } from '@aiusage/shared';
 import type { AntigravityConversation, AntigravityUsage } from './scanners/antigravity-db.js';
 
-const CACHE_SCHEMA_VERSION = 2;
+const CACHE_SCHEMA_VERSION = 3;
 const MAX_ENTRIES_PER_BUCKET = 5_000;
 
 export interface CachedAntigravityRecord {
@@ -16,7 +16,9 @@ export interface CachedAntigravityRecord {
   reasoning: number;
   model: string;
   modelId?: number;
+  modelPriority?: 1 | 2;
   timestampMs: number | null;
+  timestampPriority?: 1 | 2;
   responseId?: string;
   providerMessageId?: string;
   messageId?: string;
@@ -170,7 +172,9 @@ export class ScanCache {
         reasoning: r.reasoning,
         model: r.model,
         ...(r.modelId !== undefined ? { modelId: r.modelId } : {}),
+        ...(r.modelPriority !== undefined ? { modelPriority: r.modelPriority } : {}),
         timestamp: r.timestampMs !== null ? new Date(r.timestampMs) : null,
+        ...(r.timestampPriority !== undefined ? { timestampPriority: r.timestampPriority } : {}),
         responseId: r.responseId ?? '',
         providerMessageId: r.providerMessageId ?? '',
         messageId: r.messageId ?? '',
@@ -210,7 +214,9 @@ export class ScanCache {
           reasoning: r.reasoning,
           model: r.model,
           ...(r.modelId !== undefined ? { modelId: r.modelId } : {}),
+          ...(r.modelPriority !== undefined ? { modelPriority: r.modelPriority } : {}),
           timestampMs: r.timestamp ? r.timestamp.getTime() : null,
+          ...(r.timestampPriority !== undefined ? { timestampPriority: r.timestampPriority } : {}),
           ...(r.responseId ? { responseId: r.responseId } : {}),
           ...(r.providerMessageId ? { providerMessageId: r.providerMessageId } : {}),
           ...(r.messageId ? { messageId: r.messageId } : {}),

@@ -566,6 +566,10 @@ describe('Routed gateway models and Copilot CLI pricing', () => {
 
   it.each([
     ['group', 'claude-code', 'group/auto-claude-opus-5-5', 'claude-opus-5-5', 2.4],
+    ['claude', 'claude-code', 'claude/claude-opus-5-5', 'claude-opus-5-5', 2.4],
+    ['claude', 'claude-code', 'claude/claude-opus-5-5[1m]', 'claude-opus-5-5', 2.4],
+    ['cursor', 'claude-code', 'cursor/claude-opus-5-5', 'claude-opus-5-5', 2.4],
+    ['antigravity', 'claude-code', 'antigravity/claude-opus-5-5', 'claude-opus-5-5', 2.4],
     ['group', 'claude-code', 'group/auto-claude-fable-5-2:high', 'claude-fable-5-2', 4.8],
     ['factory', 'claude-code', 'factory/claude-fable-5.2', 'claude-fable-5-2', 4.8],
     ['group', 'claude-code', 'group/auto-grok-4-7', 'grok-4.7', 0.8],
