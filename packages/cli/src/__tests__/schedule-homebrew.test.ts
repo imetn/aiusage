@@ -3,7 +3,7 @@ import { access, mkdir, mkdtemp, realpath, rm, symlink, unlink, writeFile } from
 import { constants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { resolveCommandPaths, resolveScheduledNodePath } from '../schedule.js';
+import { resolveScheduledNodePath } from '../schedule.js';
 
 let prefix: string;
 
@@ -28,28 +28,6 @@ async function linkNode(target: string, path: string): Promise<void> {
 }
 
 describe('scheduled Node executable', () => {
-  it('uses the stable Node link while still resolving volatile CLI shims', async () => {
-    const node = await makeNode();
-    const stableNode = join(prefix, 'bin', 'node');
-    await linkNode(node, stableNode);
-    const script = join(prefix, 'package', 'cli.js');
-    await mkdir(dirname(script), { recursive: true });
-    await writeFile(script, '#!/usr/bin/env node\n');
-    const shim = join(prefix, 'fnm_multishells', '1234', 'bin', 'aiusage');
-    await linkNode(script, shim);
-
-    const originalArgv = process.argv;
-    const originalExecPath = Object.getOwnPropertyDescriptor(process, 'execPath')!;
-    process.argv = [node, shim];
-    Object.defineProperty(process, 'execPath', { ...originalExecPath, value: node });
-    try {
-      expect(resolveCommandPaths()).toEqual({ nodePath: stableNode, scriptPath: script });
-    } finally {
-      process.argv = originalArgv;
-      Object.defineProperty(process, 'execPath', originalExecPath);
-    }
-  });
-
   it('keeps the scheduled path usable after Homebrew upgrades and removes the old version', async () => {
     const oldNode = await makeNode();
     const stable = join(prefix, 'bin', 'node');

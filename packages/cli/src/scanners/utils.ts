@@ -1,6 +1,8 @@
 import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { IngestBreakdown } from '@aiusage/shared';
+import { inferProviderFromModel, type IngestBreakdown } from '@aiusage/shared';
+
+export { inferProviderFromModel };
 
 /** 早于此刻视为脏数据下界（2015-01-01），用于过滤被误判单位的时间戳 */
 const MIN_VALID_MS = Date.UTC(2015, 0, 1);
@@ -31,20 +33,6 @@ export async function fileModifiedTs(filePath: string): Promise<Date | null> {
   } catch {
     return null;
   }
-}
-
-/** 根据模型名推断底层供应商；无法识别时保留调用方指定的产品供应商。 */
-export function inferProviderFromModel(model: string, fallback: string): string {
-  const value = model.trim().toLowerCase();
-  if (/^(claude|opus|sonnet|haiku)(?:[-.]|$)/.test(value)) return 'anthropic';
-  if (/^(gpt|chatgpt|codex|o[134])(?:[-.]|$)/.test(value)) return 'openai';
-  if (/^gemini(?:[-.]|$)/.test(value)) return 'google';
-  if (/^qwen(?:[-.]|$)/.test(value)) return 'alibaba';
-  if (/^deepseek(?:[-.]|$)/.test(value)) return 'deepseek';
-  if (/^(glm|codegeex)(?:[-.]|$)/.test(value)) return 'zhipu';
-  if (/^(kimi|moonshot)(?:[-/.]|$)/.test(value)) return 'moonshot';
-  if (/^grok(?:[-.]|$)/.test(value)) return 'xai';
-  return fallback;
 }
 
 export function projectFromPath(raw: string, aliases?: Record<string, string>): string {
@@ -138,6 +126,37 @@ export function emptyResult(dates: Set<string>): Map<string, IngestBreakdown[]> 
 // 归一化模型名，去掉日期后缀（如 claude-3-5-sonnet-20241022 → claude-3-5-sonnet）
 export function normalizeModelName(name: string): string {
   return name.replace(/-\d{8}$/, '');
+}
+
+/**
+ * 计算按日期窗口过滤文件的 mtime 下界（留 24h 余量覆盖时区差）。
+ * 未指定目标日期时返回 undefined（不过滤）。
+ */
+export function modifiedSinceCutoffMs(targetDates: Iterable<string> | undefined): number | undefined {
+  const dates = targetDates ? [...targetDates].sort() : [];
+  if (dates.length === 0) return undefined;
+  return Date.parse(`${dates[0]}T00:00:00Z`) - 24 * 60 * 60 * 1000;
+}
+
+/**
+ * 文件最后写入早于最早目标日期时不可能含目标日记录，跳过以免每次同步读遍全部历史；
+ * 留一天余量覆盖时区差。未指定日期时原样返回。
+ */
+export async function keepFilesModifiedSince<T>(
+  items: T[],
+  targetDates: Iterable<string> | undefined,
+  pathOf: (item: T) => string,
+): Promise<T[]> {
+  const cutoff = modifiedSinceCutoffMs(targetDates);
+  if (cutoff === undefined) return items;
+  const keep = await Promise.all(items.map(async item => {
+    try {
+      return (await stat(pathOf(item))).mtimeMs >= cutoff;
+    } catch {
+      return false;
+    }
+  }));
+  return items.filter((_, i) => keep[i]);
 }
 
 // Pool-based 并发控制，避免同时打开过多文件句柄

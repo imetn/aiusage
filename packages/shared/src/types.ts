@@ -1,7 +1,7 @@
 // ── 统计维度 ──
 
-export type Provider = 'anthropic' | 'openai' | 'google' | 'github' | 'alibaba' | 'moonshot' | 'sourcegraph' | 'inflection' | 'cursor' | 'trae' | 'zhipu' | (string & {});
-export type Product = 'claude-code' | 'codex' | 'copilot-cli' | 'copilot-vscode' | 'gemini-cli' | 'antigravity' | 'qwen-code' | 'kimi-code' | 'amp' | 'droid' | 'opencode' | 'pi' | 'cursor' | 'trae' | 'trae-cn' | 'trae-intl' | (string & {});
+export type Provider = 'anthropic' | 'openai' | 'google' | 'github' | 'alibaba' | 'moonshot' | 'sourcegraph' | 'inflection' | 'cursor' | 'trae' | 'zhipu' | 'xai' | (string & {});
+export type Product = 'claude-code' | 'codex' | 'copilot-cli' | 'copilot-vscode' | 'gemini-cli' | 'antigravity' | 'grok-cli' | 'qwen-code' | 'kimi-code' | 'amp' | 'droid' | 'opencode' | 'pi' | 'cursor' | 'trae' | 'trae-cn' | 'trae-intl' | (string & {});
 export type Channel = 'cli' | 'ide' | 'web' | 'api';
 export type CostStatus = 'exact' | 'estimated' | 'unavailable';
 export type DeviceStatus = 'active' | 'disabled';
@@ -138,6 +138,7 @@ export interface OverviewComparisonPayload {
   totalTokens: number;
   cacheHitRate: number;
   userMessageCount?: number;
+  userMessageChars?: number;
 }
 
 export interface InteractionMetricItem {
@@ -151,6 +152,8 @@ export interface InteractionMetricsPayload {
   exactCount: number;
   proxyCount: number;
   userMessageCount?: number;
+  userMessageChars?: number;
+  promptTrend?: PromptTrendItem[];
   functionCallCount: number;
   toolCallCount: number;
   skillCallCount: number;
@@ -160,6 +163,12 @@ export interface InteractionMetricsPayload {
   topSkills: InteractionMetricItem[];
   topAgents: InteractionMetricItem[];
   kindShare: InteractionMetricItem[];
+}
+
+export interface PromptTrendItem {
+  usageDate: string;
+  messageCount: number;
+  charCount: number;
 }
 
 export interface DailyTrendItem {

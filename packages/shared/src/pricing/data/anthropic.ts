@@ -2,12 +2,47 @@ import type { ProductPricing } from '../types.js';
 
 /**
  * Anthropic Claude（含 Claude Code CLI）。
- * 单价 USD / 1M tokens。来源：https://platform.claude.com/docs/en/models/fable-5-1/overview
- * 最近核对：2026-09-05
+ * 单价 USD / 1M tokens。来源：
+ * - https://platform.claude.com/docs/en/models/fable-5-1/overview
+ * - https://platform.claude.com/docs/en/models/opus-5-5/overview
+ * 最近核对：2026-09-24
  */
 export const anthropic: Record<string, ProductPricing> = {
   'claude-code': {
     models: {
+      // https://platform.claude.com/docs/en/about-claude/pricing (2026-11-14)
+      'claude-fable-5-2': {
+        currency: 'USD',
+        effective_from: '2026-11-09',
+        input_per_million: 8,
+        output_per_million: 40,
+        cache_write_5m_per_million: 10,
+        cache_write_1h_per_million: 16,
+        cached_input_per_million: 0.2,
+      },
+      // https://platform.claude.com/docs/en/models/haiku-5-5/overview (2026-11-14)
+      'claude-haiku-5-5': {
+        currency: 'USD',
+        effective_from: '2026-10-07',
+        input_per_million: 0.1,
+        output_per_million: 0.5,
+        cache_write_5m_per_million: 0.125,
+        cache_write_1h_per_million: 0.2,
+        cached_input_per_million: 0.01,
+        tiers: [
+          { threshold: 100_000, input_per_million: 0.1, output_per_million: 0.5, cached_input_per_million: 0.01, cache_write_5m_per_million: 0.125, cache_write_1h_per_million: 0.2 },
+          { input_per_million: 0.5, output_per_million: 2.5, cached_input_per_million: 0.05, cache_write_5m_per_million: 0.625, cache_write_1h_per_million: 1 },
+        ],
+      },
+      // https://platform.claude.com/docs/en/about-claude/pricing (2026-10-20)
+      'claude-sonnet-5-5': {
+        currency: 'USD',
+        input_per_million: 2,
+        output_per_million: 10,
+        cache_write_5m_per_million: 2.5,
+        cache_write_1h_per_million: 4,
+        cached_input_per_million: 0.1,
+      },
       'claude-fable-5-1': {
         currency: 'USD',
         effective_from: '2026-09-01',
@@ -33,6 +68,15 @@ export const anthropic: Record<string, ProductPricing> = {
         cache_write_5m_per_million: 12.5,
         cache_write_1h_per_million: 20,
         cached_input_per_million: 1,
+      },
+      'claude-opus-5-5': {
+        currency: 'USD',
+        effective_from: '2026-09-22',
+        input_per_million: 4,
+        output_per_million: 20,
+        cache_write_5m_per_million: 5,
+        cache_write_1h_per_million: 8,
+        cached_input_per_million: 0.2,
       },
       'claude-opus-5': {
         currency: 'USD',
@@ -93,8 +137,7 @@ export const anthropic: Record<string, ProductPricing> = {
       },
       'claude-sonnet-5': {
         currency: 'USD',
-        effective_to: '2026-08-31',
-        notes: 'introductory pricing through 2026-08-31; standard pricing is $3 input / $15 output from 2026-09-01',
+        notes: 'permanent standard pricing ($2/$10; planned Sept 2026 increase was cancelled)',
         input_per_million: 2,
         output_per_million: 10,
         cache_write_5m_per_million: 2.5,

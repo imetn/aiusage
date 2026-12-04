@@ -1,5 +1,5 @@
-import { accessSync, constants, realpathSync } from 'node:fs';
-import { mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { constants, realpathSync } from 'node:fs';
+import { access, mkdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { homedir, platform, tmpdir } from 'node:os';
@@ -10,6 +10,7 @@ const execFileAsync = promisify(execFile);
 const LABEL = 'com.aiusage.sync';
 const PLIST_PATH = join(homedir(), 'Library', 'LaunchAgents', `${LABEL}.plist`);
 const LOG_PATH = join(homedir(), '.aiusage', 'sync.log');
+const DEFAULT_MAX_LOG_BYTES = 2 * 1024 * 1024;
 const CRON_MARKER = '# aiusage-sync';
 
 export interface ScheduleStatus {
@@ -62,8 +63,8 @@ export async function getScheduleStatus(): Promise<ScheduleStatus> {
 
 // ── resolve paths ──
 
-export function resolveScheduledNodePath(execPath = process.execPath): string {
-  // Node resolves executable symlinks, so process.execPath pins a Homebrew
+export async function resolveScheduledNodePath(execPath = process.execPath): Promise<string> {
+  // Node resolves its executable symlink, so process.execPath pins a Homebrew
   // Cellar version that can disappear on upgrade. Keep a matching stable link.
   const homebrew = execPath.match(/^(.*)\/Cellar\/(node(?:@[^/]+)?)\/[^/]+\/bin\/node$/);
   if (!homebrew) return execPath;
@@ -71,8 +72,8 @@ export function resolveScheduledNodePath(execPath = process.execPath): string {
   const [, prefix, formula] = homebrew;
   for (const candidate of [join(prefix, 'bin', 'node'), join(prefix, 'opt', formula, 'bin', 'node')]) {
     try {
-      accessSync(candidate, constants.X_OK);
-      if (realpathSync(candidate) === execPath) return candidate;
+      await access(candidate, constants.X_OK);
+      if (await realpath(candidate) === execPath) return candidate;
     } catch { /* Missing or unusable link; try the next stable path. */ }
   }
   return execPath;
@@ -87,16 +88,18 @@ export function resolveCommandPaths(): { nodePath: string; scriptPath: string } 
       '检测到通过 npx 运行，定时任务需要全局安装。\n请先执行: npm install -g @aiusage/cli',
     );
   }
-  return { nodePath: resolveScheduledNodePath(), scriptPath };
+  return { nodePath: process.execPath, scriptPath };
 }
 
 // ── macOS launchd ──
 
-async function enableLaunchd(intervalSeconds: number): Promise<ScheduleStatus> {
-  const { nodePath, scriptPath } = resolveCommandPaths();
-  await mkdir(join(homedir(), '.aiusage'), { recursive: true });
-
-  const plist = [
+export function buildLaunchdPlist(
+  nodePath: string,
+  scriptPath: string,
+  intervalSeconds: number,
+  logPath = LOG_PATH,
+): string {
+  return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
     '<plist version="1.0">',
@@ -112,14 +115,43 @@ async function enableLaunchd(intervalSeconds: number): Promise<ScheduleStatus> {
     '  </array>',
     '  <key>StartInterval</key>',
     `  <integer>${intervalSeconds}</integer>`,
+    '  <key>ProcessType</key>',
+    '  <string>Background</string>',
+    '  <key>LowPriorityIO</key>',
+    '  <true/>',
+    '  <key>Nice</key>',
+    '  <integer>10</integer>',
     '  <key>StandardOutPath</key>',
-    `  <string>${escapeXml(LOG_PATH)}</string>`,
+    `  <string>${escapeXml(logPath)}</string>`,
     '  <key>StandardErrorPath</key>',
-    `  <string>${escapeXml(LOG_PATH)}</string>`,
+    `  <string>${escapeXml(logPath)}</string>`,
     '</dict>',
     '</plist>',
     '',
   ].join('\n');
+}
+
+export async function rotateSyncLogIfNeeded(
+  logPath = LOG_PATH,
+  maxBytes = DEFAULT_MAX_LOG_BYTES,
+): Promise<boolean> {
+  try {
+    const info = await stat(logPath);
+    if (info.size <= maxBytes) return false;
+    await rename(logPath, `${logPath}.1`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function enableLaunchd(intervalSeconds: number): Promise<ScheduleStatus> {
+  const paths = resolveCommandPaths();
+  const nodePath = await resolveScheduledNodePath(paths.nodePath);
+  const { scriptPath } = paths;
+  await mkdir(join(homedir(), '.aiusage'), { recursive: true });
+
+  const plist = buildLaunchdPlist(nodePath, scriptPath, intervalSeconds);
 
   try { await execFileAsync('launchctl', ['unload', PLIST_PATH]); } catch { /* ok */ }
   await writeFile(PLIST_PATH, plist, 'utf-8');
@@ -172,7 +204,9 @@ async function getLaunchdStatus(): Promise<ScheduleStatus> {
 // ── Linux cron ──
 
 async function enableCron(intervalSeconds: number): Promise<ScheduleStatus> {
-  const { nodePath, scriptPath } = resolveCommandPaths();
+  const paths = resolveCommandPaths();
+  const nodePath = await resolveScheduledNodePath(paths.nodePath);
+  const { scriptPath } = paths;
   const cronExpr = secondsToCron(intervalSeconds);
   const logPath = join(homedir(), '.aiusage', 'sync.log');
   const cronLine = `${cronExpr} ${nodePath} ${scriptPath} sync --today >> ${logPath} 2>&1 ${CRON_MARKER}`;

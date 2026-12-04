@@ -6,6 +6,7 @@ import {
   parseTs,
   dateKey,
   walkFiles,
+  keepFilesModifiedSince,
   initDateMap,
   accumulate,
   finalize,
@@ -57,9 +58,10 @@ export async function scanCopilotDates(
   const dirs = baseDir
     ? [baseDir]
     : [join(homedir(), '.copilot', 'session-state'), join(homedir(), '.copilot', 'otel')];
-  const files = [...new Set((await Promise.all(dirs.map(dir => walkFiles(dir, '.jsonl')))).flat())];
+  const allFiles = [...new Set((await Promise.all(dirs.map(dir => walkFiles(dir, '.jsonl')))).flat())];
   const explicitOtel = baseDir ? undefined : process.env.COPILOT_OTEL_FILE_EXPORTER_PATH?.trim();
-  if (explicitOtel) files.push(explicitOtel);
+  if (explicitOtel) allFiles.push(explicitOtel);
+  const files = await keepFilesModifiedSince(allFiles, dates, filePath => filePath);
   if (files.length === 0) return emptyResult(dates);
 
   const grouped = initDateMap(dates);

@@ -6,6 +6,7 @@ import {
   parseTs,
   dateKey,
   walkFiles,
+  keepFilesModifiedSince,
   fileModifiedTs,
   inferProviderFromModel,
   initDateMap,
@@ -49,7 +50,7 @@ export async function scanDroidDates(
   const dates = new Set(targetDates);
   const dir = baseDir ?? join(homedir(), '.factory', 'sessions');
 
-  const files = await walkFiles(dir, '.settings.json');
+  const files = await keepFilesModifiedSince(await walkFiles(dir, '.settings.json'), dates, filePath => filePath);
   if (files.length === 0) return emptyResult(dates);
 
   const grouped = initDateMap(dates);

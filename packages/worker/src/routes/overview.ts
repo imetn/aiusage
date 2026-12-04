@@ -1,5 +1,6 @@
 import { PUBLIC_READ_CACHE_HEADERS, jsonError, jsonOk } from '../utils/response.js';
 import { toPublicProjectName } from '../utils/privacy.js';
+import { addModelFilter, MODEL_GROUP_SQL } from '../utils/model-group.js';
 import type { Env } from '../types.js';
 import type { OverviewComparisonPayload } from '@aiusage/shared';
 
@@ -13,6 +14,7 @@ export const TOTAL_TOKENS_SQL = `
 
 const PROJECT_DISPLAY_SQL = `COALESCE(b.project_alias, b.project_display)`;
 const ACTIVITY_PROJECT_DISPLAY_SQL = `COALESCE(a.project_alias, a.project_display)`;
+const USER_MESSAGE_KINDS = `('user_message', 'user_message_chars')`;
 
 export type FilterKey = 'deviceId' | 'provider' | 'product' | 'channel' | 'model' | 'project';
 
@@ -140,13 +142,13 @@ export async function handleOverview(url: URL, env: Env): Promise<Response> {
     }>(),
     env.DB.prepare(`
       SELECT
-        b.model AS value,
+        ${MODEL_GROUP_SQL} AS value,
         COALESCE(SUM(b.estimated_cost_usd), 0) AS estimated_cost_usd,
         COALESCE(SUM(b.event_count), 0) AS event_count
       FROM daily_usage_breakdown b
       ${where.whereClause}
-      GROUP BY b.model
-      HAVING b.model IS NOT NULL AND b.model != ''
+      GROUP BY value
+      HAVING value IS NOT NULL AND value != ''
       ORDER BY estimated_cost_usd DESC, value ASC
     `).bind(...where.params).all<{
       value: string;
@@ -170,14 +172,14 @@ export async function handleOverview(url: URL, env: Env): Promise<Response> {
     }>(),
     env.DB.prepare(`
       SELECT
-        b.model,
+        ${MODEL_GROUP_SQL} AS model,
         ${PROJECT_DISPLAY_SQL} AS project,
         COALESCE(SUM(${TOTAL_TOKENS_SQL}), 0) AS total_tokens
       FROM daily_usage_breakdown b
       ${where.whereClause}
-      GROUP BY b.model, ${PROJECT_DISPLAY_SQL}
+      GROUP BY 1, ${PROJECT_DISPLAY_SQL}
       HAVING COALESCE(SUM(${TOTAL_TOKENS_SQL}), 0) > 0
-      ORDER BY total_tokens DESC, b.model ASC, project ASC
+      ORDER BY total_tokens DESC, model ASC, project ASC
     `).bind(...where.params).all<{
       model: string;
       project: string;
@@ -354,7 +356,7 @@ export function buildWhere(filters: DashboardFilters, omit?: FilterKey): WherePa
   if (omit !== 'provider') addValueFilter(clauses, params, 'b.provider', filters.provider);
   if (omit !== 'product') addProductFilter(clauses, params, 'b', filters.product);
   if (omit !== 'channel') addValueFilter(clauses, params, 'b.channel', filters.channel);
-  if (omit !== 'model') addValueFilter(clauses, params, 'b.model', filters.model);
+  if (omit !== 'model') addModelFilter(clauses, params, filters.model);
   if (omit !== 'project') addValueFilter(clauses, params, PROJECT_DISPLAY_SQL, filters.project);
 
   return {
@@ -366,7 +368,7 @@ export function buildWhere(filters: DashboardFilters, omit?: FilterKey): WherePa
 async function loadFacetOptions(column: string, filters: DashboardFilters, env: Env): Promise<FacetItem[]> {
   const omit = toFilterKey(column);
   const where = buildWhere(filters, omit);
-  const columnExpr = column === 'project' ? PROJECT_DISPLAY_SQL : `b.${column}`;
+  const columnExpr = column === 'project' ? PROJECT_DISPLAY_SQL : column === 'model' ? MODEL_GROUP_SQL : `b.${column}`;
   const rows = await env.DB.prepare(`
     SELECT
       ${columnExpr} AS value,
@@ -374,7 +376,7 @@ async function loadFacetOptions(column: string, filters: DashboardFilters, env: 
       COALESCE(SUM(b.event_count), 0) AS event_count
     FROM daily_usage_breakdown b
     ${where.whereClause}
-    GROUP BY ${columnExpr}
+    GROUP BY value
     HAVING value IS NOT NULL AND value != ''
     ORDER BY estimated_cost_usd DESC, value ASC
     LIMIT 80
@@ -430,9 +432,10 @@ async function loadInteractionMetrics(filters: DashboardFilters, env: Env) {
     rows = await Promise.all([
     env.DB.prepare(`
       SELECT
-        COALESCE(SUM(CASE WHEN a.kind != 'user_message' AND a.confidence = 'exact' THEN a.event_count ELSE 0 END), 0) AS exact_count,
-        COALESCE(SUM(CASE WHEN a.kind != 'user_message' AND a.confidence = 'proxy' THEN a.event_count ELSE 0 END), 0) AS proxy_count,
+        COALESCE(SUM(CASE WHEN a.kind NOT IN ${USER_MESSAGE_KINDS} AND a.confidence = 'exact' THEN a.event_count ELSE 0 END), 0) AS exact_count,
+        COALESCE(SUM(CASE WHEN a.kind NOT IN ${USER_MESSAGE_KINDS} AND a.confidence = 'proxy' THEN a.event_count ELSE 0 END), 0) AS proxy_count,
         COALESCE(SUM(CASE WHEN a.kind = 'user_message' THEN a.event_count ELSE 0 END), 0) AS user_message_count,
+        COALESCE(SUM(CASE WHEN a.kind = 'user_message_chars' THEN a.event_count ELSE 0 END), 0) AS user_message_chars,
         COALESCE(SUM(CASE WHEN a.kind = 'function_call' THEN a.event_count ELSE 0 END), 0) AS function_call_count,
         COALESCE(SUM(CASE WHEN a.kind IN ('tool_call', 'custom_tool_call', 'mcp_tool_call') THEN a.event_count ELSE 0 END), 0) AS tool_call_count,
         COALESCE(SUM(CASE WHEN a.kind = 'skill_call' THEN a.event_count ELSE 0 END), 0) AS skill_call_count,
@@ -444,6 +447,7 @@ async function loadInteractionMetrics(filters: DashboardFilters, env: Env) {
       exact_count: number;
       proxy_count: number;
       user_message_count: number;
+      user_message_chars: number;
       function_call_count: number;
       tool_call_count: number;
       skill_call_count: number;
@@ -460,15 +464,16 @@ async function loadInteractionMetrics(filters: DashboardFilters, env: Env) {
       a.kind = 'agent_call'
     `, `a.source || '|' || a.name`, `a.name || ' (' || a.source || ')'`),
     loadActivityTopList(where, env, `
-      a.kind IS NOT NULL
+      a.kind != 'user_message_chars'
     `, `a.kind`, `a.kind`),
+    loadPromptTrend(where, env),
     ]);
   } catch (error) {
     if (String(error).includes('daily_activity_breakdown')) return emptyInteractionMetrics();
     throw error;
   }
 
-  const [summary, topTools, topSkills, topAgents, kindShare] = rows;
+  const [summary, topTools, topSkills, topAgents, kindShare, promptTrend] = rows;
 
   const exactCount = Number(summary?.exact_count ?? 0);
   const proxyCount = Number(summary?.proxy_count ?? 0);
@@ -478,6 +483,8 @@ async function loadInteractionMetrics(filters: DashboardFilters, env: Env) {
     exactCount,
     proxyCount,
     userMessageCount,
+    userMessageChars: Number(summary?.user_message_chars ?? 0),
+    promptTrend,
     functionCallCount: Number(summary?.function_call_count ?? 0),
     toolCallCount: Number(summary?.tool_call_count ?? 0),
     skillCallCount: Number(summary?.skill_call_count ?? 0),
@@ -521,10 +528,11 @@ async function loadComparison(filters: DashboardFilters, env: Env): Promise<Over
     }>(),
     env.DB.prepare(`
       SELECT
-        COALESCE(SUM(CASE WHEN a.kind = 'user_message' THEN a.event_count ELSE 0 END), 0) AS user_message_count
+        COALESCE(SUM(CASE WHEN a.kind = 'user_message' THEN a.event_count ELSE 0 END), 0) AS user_message_count,
+        COALESCE(SUM(CASE WHEN a.kind = 'user_message_chars' THEN a.event_count ELSE 0 END), 0) AS user_message_chars
       FROM daily_activity_breakdown a
       ${activityWhere.whereClause}
-    `).bind(...activityWhere.params).first<{ user_message_count: number }>().catch((error) => {
+    `).bind(...activityWhere.params).first<{ user_message_count: number; user_message_chars: number }>().catch((error) => {
       if (String(error).includes('daily_activity_breakdown')) return null;
       throw error;
     }),
@@ -554,6 +562,7 @@ async function loadComparison(filters: DashboardFilters, env: Env): Promise<Over
     totalTokens,
     cacheHitRate: cacheDenominator > 0 ? (cachedInputTokens / cacheDenominator) * 100 : 0,
     userMessageCount: activity ? Number(activity.user_message_count ?? 0) : undefined,
+    userMessageChars: activity ? Number(activity.user_message_chars ?? 0) : undefined,
   };
 }
 
@@ -562,6 +571,8 @@ function emptyInteractionMetrics() {
     exactCount: 0,
     proxyCount: 0,
     userMessageCount: 0,
+    userMessageChars: 0,
+    promptTrend: [],
     functionCallCount: 0,
     toolCallCount: 0,
     skillCallCount: 0,
@@ -572,6 +583,27 @@ function emptyInteractionMetrics() {
     topAgents: [],
     kindShare: [],
   };
+}
+
+// Daily human prompt volume: message count and typed characters
+async function loadPromptTrend(where: WhereParts, env: Env) {
+  const condition = `a.kind IN ${USER_MESSAGE_KINDS}`;
+  const rows = await env.DB.prepare(`
+    SELECT
+      a.usage_date AS usage_date,
+      COALESCE(SUM(CASE WHEN a.kind = 'user_message' THEN a.event_count ELSE 0 END), 0) AS message_count,
+      COALESCE(SUM(CASE WHEN a.kind = 'user_message_chars' THEN a.event_count ELSE 0 END), 0) AS char_count
+    FROM daily_activity_breakdown a
+    ${where.whereClause ? `${where.whereClause} AND ${condition}` : `WHERE ${condition}`}
+    GROUP BY a.usage_date
+    ORDER BY a.usage_date ASC
+  `).bind(...where.params).all<{ usage_date: string; message_count: number; char_count: number }>();
+
+  return (rows.results ?? []).map(row => ({
+    usageDate: row.usage_date,
+    messageCount: Number(row.message_count ?? 0),
+    charCount: Number(row.char_count ?? 0),
+  }));
 }
 
 async function loadActivityTopList(

@@ -24,6 +24,10 @@ describe('catalog 结构', () => {
       ['cursor', 'cursor'],
       ['droid', 'droid'],
       ['opencode', 'opencode'],
+      ['xai', 'opencode'],
+      ['xai', 'copilot-cli'],
+      ['xai', 'claude-code'],
+      ['xai', 'grok-cli'],
     ];
     const missing = required.filter(([p, pr]) => !catalog.providers[p]?.[pr]);
     expect(missing).toEqual([]);
@@ -44,12 +48,17 @@ describe('calculateCost — 关键模型', () => {
     ['anthropic', 'claude-code', 'claude-fable-5-1', 60], // 10 + 50
     ['anthropic', 'claude-code', 'claude-fable-5', 60], // 10 + 50
     ['anthropic', 'claude-code', 'claude-mythos-5', 60], // 10 + 50
+    ['anthropic', 'claude-code', 'claude-opus-5-5', 24], // 4 + 20
+    ['anthropic', 'claude-code', 'claude-opus-5.5', 24], // alias → claude-opus-5-5
     ['anthropic', 'claude-code', 'claude-opus-5', 30], // 5 + 25
     ['anthropic', 'claude-code', 'claude-opus-4-8', 30], // 5 + 25
     ['anthropic', 'claude-code', 'claude-opus-4-7', 30], // 5 + 25
     ['anthropic', 'claude-code', 'claude-sonnet-5', 12], // 2 + 10（intro through 2026-08-31）
     ['anthropic', 'claude-code', 'claude-sonnet-4-6', 18],
     ['openai', 'codex', 'gpt-6-astra', 95], // 长上下文：20 + 75
+    ['openai', 'codex', 'gpt-6-sol', 19], // 长上下文：4 + 15
+    ['openai', 'codex', 'gpt-6-luna', 0.95], // 长上下文：0.2 + 0.75
+    ['xai', 'opencode', 'grok-4.7', 16], // 长上下文：4 + 12
     ['openai', 'codex', 'gpt-5.6-sol', 38], // 长上下文：8 + 30
     ['openai', 'codex', 'gpt-5.6-terra', 22], // 长上下文：4 + 18
     ['openai', 'codex', 'gpt-5.6-luna', 2.2], // 长上下文：0.4 + 1.8
@@ -62,6 +71,42 @@ describe('calculateCost — 关键模型', () => {
   ])('%s/%s/%s 应等于 $%s', (provider, product, model, expected) => {
     const r = calculateCost(provider, product, model, tokens);
     expect(r.costStatus).toBe('exact');
+    expect(r.estimatedCostUsd).toBeCloseTo(expected, 4);
+  });
+
+  it.each([
+    ['openai', 'codex', 'gpt-6-sol', 1.145], // 0.05M×2 + 0.1M×0.2 + 0.01M×2.5 + 0.1M×10
+    ['openai', 'codex', 'gpt-6-luna', 0.05725], // 0.05M×0.1 + 0.1M×0.01 + 0.01M×0.125 + 0.1M×0.5
+    ['xai', 'copilot-cli', 'grok-4.7', 0.77], // 0.05M×2 + 0.1M×0.5 + 0.01M×2（写缓存按输入价）+ 0.1M×6
+  ])('%s/%s/%s 短上下文含缓存为 $%s', (provider, product, model, expected) => {
+    const r = calculateCost(provider, product, model, {
+      inputTokens: 50_000, cachedInputTokens: 100_000, cacheWriteTokens: 10_000, outputTokens: 100_000,
+    });
+    expect(r.matchedTierIndex).toBe(0);
+    expect(r.estimatedCostUsd).toBeCloseTo(expected, 3);
+  });
+
+  it('Opus 5.5 缓存读写按专属费率计费', () => {
+    const r = calculateCost('anthropic', 'claude-code', 'claude-opus-5-5', {
+      inputTokens: 0,
+      cachedInputTokens: 1_000_000,
+      cacheWriteTokens: 1_000_000,
+      cacheWrite5mTokens: 1_000_000,
+      cacheWrite1hTokens: 1_000_000,
+      outputTokens: 0,
+    });
+    expect(r.estimatedCostUsd).toBeCloseTo(0.2 + 5 + 8, 4);
+  });
+
+  it.each([
+    ['anthropic', 'claude-code', 'claude-opus-5-5-fast', 48],
+    ['openai', 'codex', 'gpt-6-sol-fast', 24],
+    ['openai', 'codex', 'gpt-6-luna-priority', 1.2],
+    ['xai', 'opencode', 'grok-4.7-fast', 16],
+  ])('%s/%s/%s fast/priority 按 2x 计为 $%s', (provider, product, model, expected) => {
+    const r = calculateCost(provider, product, model, {
+      inputTokens: 1_000_000, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 1_000_000,
+    }, { requestCount: 10 });
     expect(r.estimatedCostUsd).toBeCloseTo(expected, 4);
   });
 
@@ -407,5 +452,209 @@ describe('阶梯定价', () => {
       outputTokens: 1_000,
     });
     expect(r.matchedTierIndex).toBe(1);
+  });
+});
+
+// Sources verified 2026-10-20: OpenAI GPT-6.1 Sol model card and Anthropic pricing.
+describe('October 2026 pricing gaps', () => {
+  it('GPT-6.1 Sol includes its 5% cache-read and cache-write rates', () => {
+    const r = calculateCost('openai', 'codex', 'gpt-6.1-sol', {
+      inputTokens: 50_000, cachedInputTokens: 100_000, cacheWriteTokens: 10_000, outputTokens: 100_000,
+    });
+    expect(r.costStatus).toBe('exact');
+    expect(r.estimatedCostUsd).toBeCloseTo(1.135, 4);
+    expect(r.matchedTierIndex).toBe(0);
+  });
+  it('GPT-6.1 Sol charges the full request above 272K input tokens', () => {
+    const r = calculateCost('openai', 'codex', 'gpt-6.1-sol', {
+      inputTokens: 200_000, cachedInputTokens: 100_000, cacheWriteTokens: 10_000, outputTokens: 100_000,
+    });
+    expect(r.estimatedCostUsd).toBeCloseTo(2.37, 4);
+    expect(r.matchedTierIndex).toBe(1);
+  });
+  it.each([['fast', 2], ['priority', 2], ['ultrafast', 6]])('GPT-6.1 Sol %s has an explicit multiplier', (tier, multiplier) => {
+    const r = calculateCost('openai', 'codex', `gpt-6.1-sol-${tier}`, {
+      inputTokens: 100_000, cachedInputTokens: 100_000, cacheWriteTokens: 0, outputTokens: 100_000,
+    });
+    expect(r.estimatedCostUsd).toBeCloseTo(1.21 * Number(multiplier), 4);
+  });
+  it('Sonnet 5.5 distinguishes cache reads and both cache-write lifetimes', () => {
+    const r = calculateCost('anthropic', 'claude-code', 'claude-sonnet-5-5', {
+      inputTokens: 1_000_000, cachedInputTokens: 1_000_000,
+      cacheWriteTokens: 2_000_000, cacheWrite5mTokens: 1_000_000, cacheWrite1hTokens: 1_000_000,
+      outputTokens: 1_000_000,
+    });
+    expect(r.costStatus).toBe('exact');
+    expect(r.estimatedCostUsd).toBeCloseTo(18.6, 4);
+  });
+});
+
+describe('GPT-6.2 pricing', () => {
+  it.each([
+    ['gpt-6.2-astra', 2.144, 4.088],
+    ['gpt-6.2-sol', 0.536, 1.022],
+  ])('prices %s across the 272K threshold including cache tokens', (model, shortCost, longCost) => {
+    const tokens = { inputTokens: 200_000, cachedInputTokens: 60_000, cacheWriteTokens: 12_000, outputTokens: 10_000 };
+    expect(calculateCost('openai', 'codex', model, tokens)).toMatchObject({
+      costStatus: 'exact', estimatedCostUsd: shortCost, matchedTierIndex: 0,
+    });
+    expect(calculateCost('openai', 'codex', model, { ...tokens, inputTokens: 200_001 })).toMatchObject({
+      costStatus: 'exact', estimatedCostUsd: longCost, matchedTierIndex: 1,
+    });
+  });
+
+  it.each([['fast', 2.4], ['priority', 2.4], ['batch', 0.6]])('prices Astra with the explicit %s suffix', (tier, cost) => {
+    expect(calculateCost('openai', 'codex', `gpt-6.2-astra-${tier}`, {
+      inputTokens: 100_000, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 10_000,
+    })).toMatchObject({ costStatus: 'exact', estimatedCostUsd: cost, resolvedModel: 'gpt-6.2-astra' });
+  });
+
+  it.each([['gpt-6.2-astra', 3.6, 7.2], ['gpt-6.2-sol', 0.9, 1.8]])(
+    'switches %s Ultrafast at midnight Pacific', (model, promotionCost, listCost) => {
+      const tokens = { inputTokens: 100_000, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 10_000 };
+      const price = (usageTime: number | string) => calculateCost('openai', 'codex', `${model}-ultrafast`, tokens, { usageTime });
+      expect(price(Date.parse('2027-03-01T07:59:59.999Z'))).toMatchObject({ costStatus: 'exact', estimatedCostUsd: promotionCost });
+      expect(price(Date.parse('2027-03-01T08:00:00.000Z'))).toMatchObject({ costStatus: 'exact', estimatedCostUsd: listCost });
+      expect(price('2027-02-28')).toMatchObject({ costStatus: 'estimated', estimatedCostUsd: promotionCost });
+      expect(price('2027-03-01')).toMatchObject({ costStatus: 'estimated', estimatedCostUsd: listCost });
+    },
+  );
+});
+
+describe('November 2026 pricing gaps', () => {
+  it.each([
+    [250_000, 'gpt-6.1-terra', 0.7631, 0],
+    [250_100, 'gpt-6.1-terra', 1.2764, 1],
+    [250_100, 'gpt-6.1-terra-fast', 2.5528, 1],
+  ])('prices Terra at %i uncached input tokens with model ID %s', (inputTokens, model, expectedCost, tier) => {
+    expect(calculateCost('openai', 'codex', model, {
+      inputTokens, cachedInputTokens: 12_000, cacheWriteTokens: 10_000, outputTokens: 100_000,
+    })).toMatchObject({ costStatus: 'exact', estimatedCostUsd: expectedCost, matchedTierIndex: tier });
+  });
+
+  it.each([
+    ['claude-fable-5-2', 7.42],
+    ['claude-fable-5-2-fast', 14.84],
+  ])('prices %s with separate 5-minute and 1-hour cache writes', (model, expectedCost) => {
+    expect(calculateCost('anthropic', 'claude-code', model, {
+      inputTokens: 100_000, cachedInputTokens: 100_000, cacheWriteTokens: 200_000,
+      cacheWrite5mTokens: 100_000, cacheWrite1hTokens: 100_000, outputTokens: 100_000,
+    })).toMatchObject({ costStatus: 'exact', estimatedCostUsd: expectedCost });
+  });
+
+  it.each([
+    [70_000, 0.0186, 0],
+    [71_000, 0.0935, 1],
+  ])('prices Haiku with %i uncached tokens using total prompt length', (inputTokens, expectedCost, tier) => {
+    expect(calculateCost('anthropic', 'claude-code', 'claude-haiku-5-5', {
+      inputTokens, cachedInputTokens: 10_000, cacheWriteTokens: 20_000,
+      cacheWrite5mTokens: 10_000, cacheWrite1hTokens: 10_000, outputTokens: 16_500,
+    })).toMatchObject({ costStatus: 'exact', estimatedCostUsd: expectedCost, matchedTierIndex: tier });
+  });
+
+  it('uses the Flash-Lite rate instead of the Gemini 3.5 Flash rate', () => {
+    expect(calculateCost('google', 'gemini-cli', 'gemini-3.5-flash-lite', {
+      inputTokens: 1_000_000, cachedInputTokens: 1_000_000, cacheWriteTokens: 0, outputTokens: 1_000_000,
+    })).toMatchObject({ costStatus: 'exact', estimatedCostUsd: 2.83, resolvedModel: 'gemini-3.5-flash-lite' });
+  });
+});
+
+describe('Routed gateway models and Copilot CLI pricing', () => {
+  const shortTokens = {
+    inputTokens: 100_000, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 100_000,
+  };
+
+  it.each([
+    ['group', 'claude-code', 'group/auto-claude-opus-5-5', 'claude-opus-5-5', 2.4],
+    ['group', 'claude-code', 'group/auto-claude-fable-5-2:high', 'claude-fable-5-2', 4.8],
+    ['factory', 'claude-code', 'factory/claude-fable-5.2', 'claude-fable-5-2', 4.8],
+    ['group', 'claude-code', 'group/auto-grok-4-7', 'grok-4.7', 0.8],
+    ['grok', 'claude-code', 'grok/grok-4.7', 'grok-4.7', 0.8],
+    ['xai', 'claude-code', 'grok-4.7', 'grok-4.7', 0.8],
+    ['agy-cli', 'claude-code', 'agy-cli/gemini-4-neon', 'gemini-4-neon', 1.8],
+    ['deepseek', 'claude-code', 'deepseek-flash', 'deepseek-v4.1-flash', 0.15],
+    ['deepseek', 'claude-code', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash', 0.15],
+    ['factory', 'claude-code', 'factory/deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash', 0.15],
+    ['group', 'claude-code', 'group/auto-deepseek-v4-1-flash', 'deepseek-v4.1-flash', 0.15],
+    ['opensource', 'claude-code', 'opensource/deepseek_v4_1_flash', 'deepseek-v4.1-flash', 0.15],
+    ['openai', 'codex', 'auto/deepseek-v4.1-flash', 'deepseek-v4.1-flash', 0.15],
+    ['anthropic', 'claude-code', 'opensource/glm5.2', 'glm-5.2', Number((3.6 / 7.2).toFixed(4))],
+  ])('prices %s/%s/%s via %s at $%s', (provider, product, model, resolvedModel, expectedCost) => {
+    expect(calculateCost(provider, product, model, shortTokens)).toMatchObject({
+      costStatus: 'exact', resolvedModel, estimatedCostUsd: expectedCost,
+    });
+  });
+
+  it('prices newly added DeepSeek, Zhipu, Moonshot, Alibaba, and xAI models', () => {
+    const oneMillion = { inputTokens: 1_000_000, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 1_000_000 };
+
+    // DeepSeek V4 Pro price changes across historical promo, June list, and August 0813 revision
+    expect(calculateCost('deepseek', 'deepseek-chat', 'deepseek-v4-pro', oneMillion, { usageTime: '2026-05-25' })).toMatchObject({
+      costStatus: 'exact', estimatedCostUsd: 1.305,
+    });
+    expect(calculateCost('deepseek', 'deepseek-chat', 'deepseek-v4-pro', oneMillion, { usageTime: '2026-07-01' })).toMatchObject({
+      costStatus: 'exact', estimatedCostUsd: 5.22,
+    });
+    expect(calculateCost('deepseek', 'deepseek-chat', 'deepseek-v4-pro', oneMillion, { usageTime: '2026-11-27' })).toMatchObject({
+      costStatus: 'exact', estimatedCostUsd: 5.28,
+    });
+
+    // Moonshot Kimi K3.1 Pro (13 + 1.3 + 13*0.5 + 26*0.5 + 68 = 101.8 CNY)
+    expect(calculateCost('moonshot', 'kimi-code', 'kimi-k3.1', {
+      inputTokens: 1_000_000, cachedInputTokens: 1_000_000,
+      cacheWriteTokens: 1_000_000, cacheWrite5mTokens: 500_000, cacheWrite1hTokens: 500_000,
+      outputTokens: 1_000_000,
+    })).toMatchObject({
+      costStatus: 'exact', resolvedModel: 'kimi-k3.1-pro', estimatedCostUsd: Number((101.8 / 7.2).toFixed(4)),
+    });
+
+    // Zhipu GLM-5.3 / Flash / FlashX
+    expect(calculateCost('zhipu', 'glm-chat', 'glm-5.3', oneMillion)).toMatchObject({
+      costStatus: 'exact', estimatedCostUsd: Number((36 / 7.2).toFixed(4)),
+    });
+    expect(calculateCost('zhipu', 'glm-chat', 'glm-5.3-flash', oneMillion)).toMatchObject({
+      costStatus: 'exact', estimatedCostUsd: Number((3.6 / 7.2).toFixed(4)),
+    });
+
+    // Alibaba Qwen4-Max & tiered Qwen3.6-Plus
+    expect(calculateCost('alibaba', 'qwen-code', 'qwen4-max', oneMillion)).toMatchObject({
+      costStatus: 'exact', estimatedCostUsd: Number((40 / 7.2).toFixed(4)),
+    });
+    expect(calculateCost('alibaba', 'qwen-code', 'qwen3.6-plus', shortTokens)).toMatchObject({
+      costStatus: 'exact', matchedTierIndex: 0, estimatedCostUsd: Number((1.4 / 7.2).toFixed(4)),
+    });
+    expect(calculateCost('alibaba', 'qwen-code', 'qwen3.6-plus', oneMillion)).toMatchObject({
+      costStatus: 'exact', matchedTierIndex: 1, estimatedCostUsd: Number((56 / 7.2).toFixed(4)),
+    });
+
+    // xAI Grok 4.3 & Build 0.1
+    expect(calculateCost('xai', 'opencode', 'grok-4.3', shortTokens)).toMatchObject({
+      costStatus: 'exact', matchedTierIndex: 0, estimatedCostUsd: 0.375,
+    });
+    expect(calculateCost('xai', 'opencode', 'grok-build-0.1', oneMillion)).toMatchObject({
+      costStatus: 'exact', matchedTierIndex: 1, estimatedCostUsd: 6,
+    });
+  });
+
+  it.each([
+    ['claude-sonnet-5.5', 'claude-sonnet-5-5', 1.2],
+    ['gpt-6-luna', 'gpt-6-luna', 0.06],
+  ])('prices github/copilot-cli/%s via %s at $%s', (model, resolvedModel, expectedCost) => {
+    expect(calculateCost('github', 'copilot-cli', model, shortTokens)).toMatchObject({
+      costStatus: 'exact', resolvedModel, estimatedCostUsd: expectedCost,
+    });
+  });
+
+  it.each([
+    ['gemini-pro-orchestrator-neon', 'gemini-4-neon'],
+    ['gemini-pro-orchestrator-g1-pro', 'gemini-4-argon'],
+    ['gemini-3-flash-agent-a', 'gemini-3.5-flash'],
+    ['gemini-3-flash', 'gemini-3-flash-preview'],
+    ['gemini-3.5-flash-extra-low', 'gemini-3.5-flash'],
+  ])('normalizes Antigravity orchestrator/variant model %s to %s', (model, resolvedModel) => {
+    const r = calculateCost('google', 'antigravity', model, shortTokens);
+    expect(r.resolvedModel).toBe(resolvedModel);
+    expect(r.estimatedCostUsd).toBeGreaterThan(0);
+    expect(r.costStatus).not.toBe('unavailable');
   });
 });

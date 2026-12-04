@@ -16,6 +16,8 @@ test('catalog.json exposes the public pricing catalog', async () => {
   assert.equal(catalog.providers.anthropic['claude-code'].models['claude-opus-5']?.output_per_million, 25);
   assert.equal(catalog.providers.anthropic['claude-code'].models['claude-sonnet-5']?.input_per_million, 2);
   assert.equal(catalog.providers.openai.codex.models['gpt-6-astra']?.input_per_million, 10);
+  assert.equal(catalog.providers.openai.codex.models['gpt-6.2-astra']?.cached_input_per_million, 0.4);
+  assert.equal(catalog.providers.openai.codex.models['gpt-6.2-sol']?.tiers?.[1]?.output_per_million, 15);
   assert.equal(catalog.providers.openai.codex.models['gpt-6-astra']?.tiers?.[1]?.output_per_million, 75);
   assert.equal(catalog.providers.openai.codex.models['gpt-5.6-sol']?.input_per_million, 4);
   assert.equal(catalog.providers.openai.codex.models['gpt-5.6-terra']?.input_per_million, 2);
@@ -24,6 +26,15 @@ test('catalog.json exposes the public pricing catalog', async () => {
   assert.equal(catalog.providers.openai.codex.models['gpt-5.5-pro']?.tiers?.[1]?.output_per_million, 270);
   assert.equal(catalog.providers.openai.codex.models['gpt-5.4']?.tiers?.[1]?.output_per_million, 22.5);
   assert.equal(catalog.providers.openai.codex.models['gpt-5.4-pro']?.tiers?.[1]?.input_per_million, 60);
+  assert.equal(catalog.providers.anthropic['claude-code'].models['claude-opus-5-5']?.cached_input_per_million, 0.2);
+  assert.equal(catalog.providers.openai.codex.models['gpt-6-sol']?.output_per_million, 10);
+  assert.equal(catalog.providers.openai.codex.models['gpt-6-luna']?.tiers?.[1]?.output_per_million, 0.75);
+  assert.equal(catalog.providers.xai.opencode.models['grok-4.7']?.tiers?.[1]?.input_per_million, 4);
   assert.equal(catalog.aliases?.k3, 'kimi-k3');
+  assert.equal(catalog.aliases?.['deepseek-flash'], 'deepseek-v4.1-flash');
   assert.equal(catalog.providers.moonshot['kimi-code'].models['kimi-k3']?.cached_input_per_million, 2);
+  assert.equal(catalog.providers.moonshot['kimi-code'].models['kimi-k3.1-pro']?.output_per_million, 68);
+  assert.equal(catalog.providers.deepseek['deepseek-chat'].models['deepseek-v4.1-flash']?.output_per_million, 1.2);
+  assert.equal(catalog.providers.zhipu['glm-chat'].models['glm-5.2']?.output_per_million, 28);
+  assert.equal(catalog.providers.alibaba['qwen-code'].models['qwen4-max']?.input_per_million, 10);
 });

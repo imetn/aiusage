@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import * as zlib from 'node:zlib';
 
 const mockHomedir = vi.fn();
 
@@ -180,6 +181,66 @@ describe('buildLocalReport', () => {
     expect(report.bySource.map(source => source.source)).toEqual(['openai/trae-cn']);
     expect(report.totals.totalTokens).toBe(310);
   });
+
+  it('discovers and reports compressed Codex .jsonl.zst sessions across sessions and archived_sessions in all-history reports', async () => {
+    const zstdCompressSync = (zlib as unknown as { zstdCompressSync?: (buf: Buffer) => Buffer }).zstdCompressSync;
+    if (typeof zstdCompressSync !== 'function') return;
+
+    const activeDir = join(homeDir, '.codex', 'sessions', '2026', '05', '10');
+    const archivedDir = join(homeDir, '.codex', 'archived_sessions', '2026');
+    await Promise.all([
+      mkdir(activeDir, { recursive: true }),
+      mkdir(archivedDir, { recursive: true }),
+    ]);
+
+    const activeLines = [
+      { type: 'session_meta', timestamp: '2026-05-10T12:00:00.000Z', payload: { id: 'sess-zst-active', cwd: '/Users/test/repo-a' } },
+      { type: 'turn_context', timestamp: '2026-05-10T12:00:00.000Z', payload: { model: 'gpt-6-astra', cwd: '/Users/test/repo-a' } },
+      {
+        type: 'event_msg',
+        timestamp: '2026-05-10T12:00:05.000Z',
+        payload: {
+          type: 'token_count',
+          info: {
+            last_token_usage: { input_tokens: 10_000, cached_input_tokens: 6_000, output_tokens: 500 },
+            total_token_usage: { input_tokens: 10_000, cached_input_tokens: 6_000, output_tokens: 500 },
+          },
+        },
+      },
+    ];
+    const archivedLines = [
+      { type: 'session_meta', timestamp: '2026-04-02T12:00:00.000Z', payload: { id: 'sess-zst-archived', cwd: '/Users/test/repo-b' } },
+      { type: 'turn_context', timestamp: '2026-04-02T12:00:00.000Z', payload: { model: 'gpt-6-sol', cwd: '/Users/test/repo-b' } },
+      {
+        type: 'token_usage_record',
+        timestamp: '2026-04-02T12:00:05.000Z',
+        payload: {
+          response_id: 'resp_archived_1',
+          usage: { input_tokens: 5_000, cached_input_tokens: 2_000, output_tokens: 300 },
+        },
+      },
+    ];
+
+    await Promise.all([
+      writeFile(
+        join(activeDir, 'rollout-2026-05-10.jsonl.zst'),
+        zstdCompressSync(Buffer.from(activeLines.map(l => JSON.stringify(l)).join('\n'), 'utf-8')),
+      ),
+      writeFile(
+        join(archivedDir, 'session-archived-2026-04-02.jsonl.zst'),
+        zstdCompressSync(Buffer.from(archivedLines.map(l => JSON.stringify(l)).join('\n'), 'utf-8')),
+      ),
+    ]);
+
+    const { buildLocalReport } = await import('../report.js');
+    const report = await buildLocalReport('all', { tools: ['codex'] });
+
+    expect(report.daily.map(day => day.usageDate)).toEqual(['2026-04-02', '2026-05-10']);
+    expect(report.totals.eventCount).toBe(2);
+    expect(report.totals.inputTokens).toBe(7_000); // 4000 + 3000
+    expect(report.totals.cachedInputTokens).toBe(8_000); // 6000 + 2000
+    expect(report.totals.outputTokens).toBe(800); // 500 + 300
+  });
 });
 
 describe('Trae CLI filters', () => {
@@ -194,6 +255,15 @@ describe('Trae CLI filters', () => {
 });
 
 describe('calculateBreakdownCost', () => {
+  it('uses the usage date and includes reasoning in a GPT-6.2 fallback estimate', async () => {
+    const { calculateBreakdownCost } = await import('../report.js');
+    const cost = calculateBreakdownCost({
+      provider: 'openai', product: 'codex', channel: 'cli', model: 'gpt-6.2-sol-ultrafast', project: 'unknown',
+      eventCount: 2, inputTokens: 100_000, cachedInputTokens: 0, cacheWriteTokens: 0,
+      outputTokens: 50_000, reasoningOutputTokens: 50_000,
+    }, new Set(), undefined, '2026-11-18');
+    expect(cost).toBe(3.6);
+  });
   it('only trusts scanner cost when the selected catalog version matches', async () => {
     const { calculateBreakdownCost } = await import('../report.js');
     const { catalog } = await import('@aiusage/shared');
@@ -338,4 +408,32 @@ describe('calculateBreakdownCost', () => {
     expect(cost).toBe(2);
     expect([...warnings]).toEqual(['gpt-5.6-sol 的阶梯价格已按每事件平均输入量估算。']);
   });
+});
+
+it('includes Antigravity thinking in billed output exactly once', async () => {
+  const { calculateBreakdownCost } = await import('../report.js');
+  expect(calculateBreakdownCost({
+    provider: 'google', product: 'antigravity', channel: 'cli', model: 'gemini-4-neon-high', project: 'unknown',
+    eventCount: 1, inputTokens: 1_000_000, cachedInputTokens: 0, cacheWriteTokens: 0,
+    outputTokens: 200_000, reasoningOutputTokens: 800_000,
+  }, new Set())).toBe(18);
+});
+
+it('keeps zeroed legacy replacement buckets out of report activity', async () => {
+  const scan = await import('../scan.js');
+  const zero = { eventCount: 0, inputTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 0, reasoningOutputTokens: 0 };
+  const spy = vi.spyOn(scan, 'scanDates').mockResolvedValue([{
+    usageDate: '2026-11-01', totals: zero,
+    breakdowns: [{ provider: 'google', product: 'antigravity', channel: 'ide', model: 'unknown', project: 'unknown', ...zero }],
+  }]);
+  try {
+    const { buildLocalReport } = await import('../report.js');
+    const report = await buildLocalReport('all', { dates: ['2026-11-01'], tools: ['antigravity'] });
+    expect(report.daysWithData).toBe(0);
+    expect(report.daily).toEqual([]);
+    expect(report.byModel).toEqual([]);
+    expect(report.bySource).toEqual([]);
+  } finally {
+    spy.mockRestore();
+  }
 });

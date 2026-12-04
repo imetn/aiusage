@@ -18,6 +18,7 @@ packages/shared/src/pricing/
     ├── zhipu.ts         (GLM)
     ├── github.ts        (Copilot — 影子价)
     ├── sourcegraph.ts   (Amp — 影子价)
+    ├── xai.ts           (Grok — OpenCode / Copilot 调用)
     └── placeholders.ts  (inflection / cursor / droid / opencode — 空表)
 ```
 
@@ -78,8 +79,9 @@ Worker 启动时可通过 env 覆盖（暂未实现，规划中）。
 
 模型名后缀 `-fast` / `-priority` 会先剥离为基础模型，再按 provider/product 应用倍率：
 
-- Anthropic：`claude-opus-5-fast` 与 `claude-opus-4-8-fast` 按官方 fast mode 价折算为 `2x`；`claude-opus-4-7-fast` 只保留历史日志重算的 `6x`；`claude-opus-4-6-fast` 现按标准价
-- OpenAI Codex：`gpt-6-astra-fast` / `-priority` 按 Fast mode `2x` 处理；其他型号继续使用各自的已登记倍率
+- Anthropic：`claude-opus-5-5-fast`、`claude-opus-5-fast` 与 `claude-opus-4-8-fast` 按官方 fast mode 价折算为 `2x`；`claude-opus-4-7-fast` 只保留历史日志重算的 `6x`；`claude-opus-4-6-fast` 现按标准价
+- xAI：`grok-4.7-fast` 按 `2x`（官方长上下文档为 1.5x，此处保守取 2x）
+- OpenAI Codex：`gpt-6-astra` / `gpt-6-sol` / `gpt-6-luna` 的 `-fast` / `-priority` 按 Fast mode `2x` 处理；其他型号继续使用各自的已登记倍率
 
 ## 阶梯定价
 
@@ -121,3 +123,67 @@ Codex scanner 会先按单次请求命中阶梯并累计 `costUSD`，同时携�
 - `pnpm --filter @aiusage/shared test` — 校验关键模型可解析、阶梯命中、币种折算
 - `pnpm --filter @aiusage/worker test` — Worker 端 calculateCost 行为回归
 - `pnpm --filter @aiusage/cli test` — CLI report 集成测试
+
+## 2026-10-20 核对
+
+补齐 GPT-6.1 Sol 与 Claude Sonnet 5.5。单位为 USD / 百万 Token：
+
+| 模型 | 输入 | 缓存读取 | 缓存写入 | 输出 |
+| --- | ---: | ---: | ---: | ---: |
+| GPT-6.1 Sol | 2 | 0.1 | 2.5 | 10 |
+| Claude Sonnet 5.5 | 2 | 0.1 | 2.5（5 分钟）/ 4（1 小时） | 10 |
+
+GPT-6.1 Sol 单请求输入超过 272K 时，输入与缓存费率为 2 倍，输出为 1.5 倍；Fast/Priority 为标准费率 2 倍，Ultrafast 为 6 倍。服务等级以后缀明确传入计费器；缺少请求级等级时不能据此恢复历史等级。按日聚合且缺少单请求明细时，长上下文费用仍是按平均输入估算。
+
+来源：[OpenAI 模型卡](https://developers.openai.com/api/docs/models/gpt-6.1-sol)、[Anthropic 定价](https://platform.claude.com/docs/en/about-claude/pricing)。
+
+未给内部模型名或第三方路由模型套用不确定费率。DeepSeek 历史记录涉及版本、峰谷时间与实际服务方，当前官方价格不能直接当作旧记录的价格。
+
+## 2026-11-14 核对
+
+| 模型 | 输入 | 缓存读取 | 缓存写入 | 输出 |
+| --- | ---: | ---: | ---: | ---: |
+| GPT-6.1 Terra（≤272K 输入） | 1 | 0.05 | 1.25（30 分钟） | 5 |
+| GPT-6.1 Terra（>272K 输入） | 2 | 0.1 | 2.5（30 分钟） | 7.5 |
+| Claude Fable 5.2 | 8 | 0.2 | 10（5 分钟）/ 16（1 小时） | 40 |
+| Claude Haiku 5.5（≤100K 输入） | 0.1 | 0.01 | 0.125（5 分钟）/ 0.2（1 小时） | 0.5 |
+| Claude Haiku 5.5（>100K 输入） | 0.5 | 0.05 | 0.625（5 分钟）/ 1（1 小时） | 2.5 |
+| Gemini 3.5 Flash-Lite | 0.3 | 0.03 | — | 2.5 |
+
+单位为 USD / 百万 Token。已标注档位的 Terra Fast/Priority 与 Fable 5.2 Fast 均按标准价 2 倍计算。Terra 日志只有缓存写入总量时使用 30 分钟价。
+
+来源：[OpenAI Terra 模型卡](https://developers.openai.com/api/docs/models/gpt-6.1-terra)、[Anthropic 定价](https://platform.claude.com/docs/en/about-claude/pricing)、[Google 定价](https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite)。
+
+## 2026-11-18 核对
+
+| 模型 | 单次请求输入量 | 输入 | 缓存读取 | 缓存写入（30 分钟） | 输出 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| GPT-6.2 Astra | ≤272K | 8 | 0.40 | 10 | 40 |
+| GPT-6.2 Astra | >272K | 16 | 0.80 | 20 | 60 |
+| GPT-6.2 Sol | ≤272K | 2 | 0.10 | 2.50 | 10 |
+| GPT-6.2 Sol | >272K | 4 | 0.20 | 5 | 15 |
+
+单位为 USD / 百万 Token。带费率后缀的模型按同一上下文档位乘倍率，Fast/Priority 为 2 倍，Batch 为 0.5 倍，Ultrafast 在 2027-03-01 00:00（美国太平洋时间）从 3 倍变为 6 倍。逐请求按时间戳切价，只有设备本地日期的聚合记录在切价临界日按日期估算。Codex 缓存写入总量按 30 分钟费率计算。
+
+来源：[OpenAI Astra 模型卡](https://developers.openai.com/api/docs/models/gpt-6.2-astra)、[OpenAI Sol 模型卡](https://developers.openai.com/api/docs/models/gpt-6.2-sol)、[OpenAI 定价](https://developers.openai.com/api/docs/pricing)。
+
+## 2026-11-27 核对
+
+补齐线上路由命中的模型与扩展档主流国产/xAI/Gemini Flash 新版本，并将 `agy-cli/` 加入路由网关剥离前缀、在 Antigravity 离线 ID 映射中补齐 Gemini 4 Neon（`1532` High / `1534` Low / `1535` XHigh）：
+
+| 厂商 / 模型 | 币种 | 输入 | 缓存命中 | 缓存写入 | 输出 | 备注 |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| DeepSeek `deepseek-v4.1-flash`（含 `deepseek-flash` / `-1017`） | USD | 0.30 | 0.006 | — | 1.20 | 峰时标准价；闲时 5 折（0.15 / 0.003 / 0.60） |
+| DeepSeek `deepseek-v4-pro`（`2026-08-13` 起） | USD | 1.32 | 0.044 | — | 3.96 | 保留 `2026-05-31` 前促销价与 `2026-06-01` 过渡价 |
+| 智谱 `glm-5.2` / `glm-5.3` | CNY | 8 | 2 | — | 28 | 1M 上下文统一单价 |
+| 智谱 `glm-5.3-flash` / `glm-5.3-flashx` | CNY | 0.8 / 2 | 0.23 / 0.57 | — | 2.8 / 7 | 1M 上下文 |
+| Moonshot `kimi-k3.1-pro` | CNY | 13 | 1.3 | 13（5m）/ 26（1h） | 68 | 同步补齐 `kimi-k3` 的 5m/1h 写入价 |
+| Moonshot `kimi-k3.1-pro-highspeed` | CNY | 26 | 1.3 | 26（5m）/ 52（1h） | 136 | 高速版 |
+| 阿里云 `qwen4-max` / `qwen3.8-max` / `qwen3.7-max` | CNY | 10 / 12 / 12 | — | — | 30 / 36 / 36 | `qwen4-max` 1M 不分档 |
+| 阿里云 `qwen3.6-plus` / `qwen3.5-plus` / `qwen3.5-flash` | CNY | 阶梯 | — | — | 阶梯 | 分别按 256K / 128K-256K / 128K 分档 |
+| Google `gemini-3.7-flash` / `gemini-3.6-flash` | USD | 0.75 | 0.075 | — | 3.75 | `2027-01-01` 起 1.50 / 0.15 / 7.50 |
+| xAI `grok-4.6` / `4.5` / `4.3` / `4.20` / `grok-build-0.1` | USD | 1–2 | 0.2–0.5 | 同输入 | 2–6 | ≥200K 输入整次请求翻倍 |
+
+同时清理 `claude-sonnet-5` 已取消涨价的过时备注（永久维持 $2/$10），并更新 `gpt-5.6-sol` 促销延期备注。
+
+来源：[DeepSeek 定价](https://api-docs.deepseek.com/quick_start/pricing/)、[智谱 BigModel](https://bigmodel.cn/pricing)、[Kimi 开放平台](https://platform.kimi.com/docs/pricing/chat)、[阿里云百炼](https://help.aliyun.com/zh/model-studio/model-pricing)、[Google Gemini 定价](https://ai.google.dev/gemini-api/docs/pricing)、[xAI 定价](https://docs.x.ai/developers/pricing)。

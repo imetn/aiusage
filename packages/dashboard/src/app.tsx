@@ -20,6 +20,7 @@ import { KpiCard, CostKpiCard } from './components/kpi-card';
 import { useFetchCnyRate, useCurrencyStore } from './hooks/use-cny-rate';
 import { CostTrendChart } from './components/cost-trend-chart';
 import { TokenTrendChart } from './components/token-trend-chart';
+import { PromptTrendChart } from './components/prompt-trend-chart';
 import { TokenCompositionChart } from './components/token-composition-chart';
 import { FlowChart } from './components/flow-chart';
 import { DonutSection } from './components/donut-section';
@@ -27,7 +28,6 @@ import { ActivityHeatmap } from './components/activity-heatmap';
 import { buildActivityHeatmapData } from './utils/activity-heatmap-data';
 import { HeaderLogo, FooterLogo, useFaviconFromLogo } from './components/site-logo';
 import { SITE_TITLE } from './site-config';
-import type { InteractionMetricItem, InteractionMetricsPayload } from '@aiusage/shared';
 import codexIcon from '@lobehub/icons-static-svg/icons/codex-color.svg?url';
 import claudeCodeIcon from '@lobehub/icons-static-svg/icons/claudecode-color.svg?url';
 import claudeIcon from '@lobehub/icons-static-svg/icons/claude-color.svg?url';
@@ -47,6 +47,8 @@ import ampIcon from '@lobehub/icons-static-svg/icons/amp-color.svg?url';
 import cursorIcon from '@lobehub/icons-static-svg/icons/cursor.svg?url';
 import opencodeIcon from '@lobehub/icons-static-svg/icons/opencode.svg?url';
 import moonshotIcon from '@lobehub/icons-static-svg/icons/moonshot.svg?url';
+import grokIcon from '@lobehub/icons-static-svg/icons/grok.svg?url';
+import xaiIcon from '@lobehub/icons-static-svg/icons/xai.svg?url';
 
 // ────────────────────────────────────────
 // Constants
@@ -97,6 +99,7 @@ function productIcon(value: string): FilterIconAsset | undefined {
   if (id.includes('amp')) return colorIcon(ampIcon);
   if (id.includes('cursor')) return monoIcon(cursorIcon);
   if (id.includes('opencode')) return monoIcon(opencodeIcon);
+  if (id.includes('grok')) return monoIcon(grokIcon);
   return undefined;
 }
 
@@ -113,6 +116,8 @@ function modelIcon(value: string, label: string): FilterIconAsset {
   if (id.includes('qwen') || id.includes('通义')) return colorIcon(qwenIcon);
   if (id.includes('copilot')) return monoIcon(copilotIcon);
   if (id.includes('trae')) return colorIcon(traeIcon);
+  if (id.includes('grok')) return monoIcon(grokIcon);
+  if (id.includes('xai')) return monoIcon(xaiIcon);
   if (id.includes('gpt') || /\bo\d/.test(id) || id.includes('openai')) return monoIcon(openaiIcon);
   return componentIcon(BrainCircuit);
 }
@@ -378,108 +383,6 @@ function MultiSelectFilter({
   );
 }
 
-function InteractionMetricTile({
-  label,
-  value,
-  suffix,
-}: {
-  label: string;
-  value: string;
-  suffix?: string;
-}) {
-  return (
-    <div className="min-w-0 border-b border-slate-100 pb-3 last:border-b-0 dark:border-white/[0.08] sm:border-b-0 sm:pb-0">
-      <div className="text-[11px] font-medium uppercase tracking-[0.06em] text-slate-400 dark:text-slate-500">
-        {label}
-      </div>
-      <div className="mt-1.5 text-[20px] font-semibold leading-none tracking-tight text-slate-900 dark:text-slate-300">
-        {value}
-        {suffix && <span className="text-slate-300 dark:text-slate-600">{suffix}</span>}
-      </div>
-    </div>
-  );
-}
-
-function InteractionTopList({
-  title,
-  items,
-  locale,
-  proxyLabel,
-}: {
-  title: string;
-  items: InteractionMetricItem[];
-  locale: Locale;
-  proxyLabel: string;
-}) {
-  if (!items.length) return null;
-  const max = Math.max(...items.map((item) => item.eventCount), 1);
-  return (
-    <div className="min-w-0">
-      <h3 className="mb-3 text-[13px] font-semibold text-slate-900 dark:text-slate-300">{title}</h3>
-      <div className="grid gap-2.5">
-        {items.slice(0, 6).map((item) => {
-          const proxy = item.proxyCount ?? 0;
-          const exact = Math.max(0, item.eventCount - proxy);
-          const value = proxy > 0 && exact > 0
-            ? `${formatCompact(exact, locale)} / ${formatCompact(proxy, locale)} ${proxyLabel}`
-            : proxy > 0
-            ? `${formatCompact(proxy, locale)} ${proxyLabel}`
-            : formatCompact(item.eventCount, locale);
-          return (
-            <div key={item.value} className="min-w-0">
-              <div className="mb-1 flex items-baseline justify-between gap-3 text-[12px]">
-                <span className="truncate font-medium text-slate-600 dark:text-slate-400">{item.label}</span>
-                <span className="shrink-0 tabular-nums text-slate-400 dark:text-slate-500">{value}</span>
-              </div>
-              <div className="h-1.5 overflow-hidden rounded-full bg-slate-100 dark:bg-[#1a1a1a]">
-                <div
-                  className="h-full rounded-full bg-slate-800 transition-all duration-500 dark:bg-slate-300"
-                  style={{ width: `${Math.max(4, (item.eventCount / max) * 100)}%` }}
-                />
-              </div>
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
-function InteractionMetricsSection({
-  metrics,
-  t,
-  locale,
-  animationDelay = '150ms',
-}: {
-  metrics: InteractionMetricsPayload;
-  t: T;
-  locale: Locale;
-  animationDelay?: string;
-}) {
-  return (
-    <div className="card fade-up p-6" style={{ animationDelay }}>
-      <SectionHeader
-        title={t.interactionMetrics}
-        stat={`${formatCompact(metrics.exactCount, locale)} ${t.exactEvents}`}
-      />
-      <div className="mt-5 grid gap-4 sm:grid-cols-4">
-        <InteractionMetricTile label={t.functionCalls} value={formatCompact(metrics.functionCallCount, locale)} />
-        <InteractionMetricTile label={t.toolCalls} value={formatCompact(metrics.toolCallCount, locale)} />
-        <InteractionMetricTile
-          label={t.skillCalls}
-          value={formatCompact(metrics.skillCallCount, locale)}
-          suffix={metrics.skillProxyCount > 0 ? ` / ${formatCompact(metrics.skillProxyCount, locale)}` : undefined}
-        />
-        <InteractionMetricTile label={t.subagents} value={formatCompact(metrics.subagentCount, locale)} />
-      </div>
-      <div className="mt-6 grid gap-6 lg:grid-cols-2">
-        <InteractionTopList title={t.topTools} items={metrics.topTools} locale={locale} proxyLabel={t.proxy} />
-        <InteractionTopList title={t.topSkills} items={metrics.topSkills} locale={locale} proxyLabel={t.proxy} />
-      </div>
-    </div>
-  );
-}
-
 // ────────────────────────────────────────
 // App
 // ────────────────────────────────────────
@@ -571,7 +474,9 @@ export function App() {
       outputTokens: formatDeltaPercent(kpis?.outputTokens, comparison.outputTokens + comparison.reasoningOutputTokens),
       cachedTokens: formatDeltaPercent(kpis?.cachedTokens, comparison.cachedInputTokens),
       activeDays: formatDeltaPercent(overview.activeDays, comparison.activeDays),
-      totalEvents: formatDeltaPercent(overview.totalEvents, comparison.totalEvents),
+      userMessageChars: typeof overview.interactionMetrics?.userMessageChars === 'number'
+        ? formatDeltaPercent(overview.interactionMetrics.userMessageChars, comparison.userMessageChars)
+        : undefined,
       userMessages: formatDeltaPercent(userMessageCount, comparison.userMessageCount),
       avgDailyCost: formatDeltaPercent(overview.averageDailyCostUsd, comparison.averageDailyCostUsd),
       cacheHitRate: formatDeltaPercent(kpis?.cacheHitRate, comparison.cacheHitRate),
@@ -734,9 +639,11 @@ export function App() {
             </div>
             <div className="card">
               <KpiCard
-                label={t.totalEvents}
-                value={formatNumber(overview?.totalEvents ?? 0)}
-                delta={kpiDeltas.totalEvents}
+                label={t.userMessageChars}
+                value={typeof overview?.interactionMetrics?.userMessageChars === 'number'
+                  ? formatCompact(overview.interactionMetrics.userMessageChars, locale)
+                  : t.unavailable}
+                delta={kpiDeltas.userMessageChars}
               />
             </div>
             <div className="card">
@@ -768,10 +675,6 @@ export function App() {
             <ActivityHeatmap days={activityHeatmap.days} metricLabel={activityHeatmap.metricLabel} locale={locale} />
           </div>
 
-          {overview?.interactionMetrics && (
-            <InteractionMetricsSection metrics={overview.interactionMetrics} t={t} locale={locale} animationDelay="150ms" />
-          )}
-
           {/* ── Cost Trend ── */}
           <div className="card fade-up p-6" style={{ animationDelay: '180ms' }}>
             <SectionHeader title={t.costTrend} stat={unavailable ? t.unavailable : formatUsd(overview?.totalCostUsd ?? 0)} />
@@ -785,6 +688,24 @@ export function App() {
                 />
               </ChartBoundary>
             )}
+          </div>
+
+          {/* ── Prompt Trend ── */}
+          <div className="card fade-up p-6" style={{ animationDelay: '205ms' }}>
+            <SectionHeader
+              title={t.promptTrend}
+              stat={typeof overview?.interactionMetrics?.userMessageChars === 'number'
+                ? `${formatNumber(overview.interactionMetrics.userMessageCount ?? 0)} / ${formatCompact(overview.interactionMetrics.userMessageChars, locale)}`
+                : undefined}
+            />
+            <ChartBoundary name="Prompt Trend">
+              <PromptTrendChart
+                data={overview?.interactionMetrics?.promptTrend ?? []}
+                dates={(overview?.dailyTrend ?? []).map(d => d.usageDate)}
+                locale={locale}
+                labels={{ messageCount: t.promptMessages, charCount: t.promptChars }}
+              />
+            </ChartBoundary>
           </div>
 
           {/* ── Token Trend ── */}

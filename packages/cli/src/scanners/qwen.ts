@@ -7,6 +7,7 @@ import {
   dateKey,
   resolveProjectFields,
   walkFiles,
+  keepFilesModifiedSince,
   fileModifiedTs,
   initDateMap,
   accumulate,
@@ -46,7 +47,8 @@ export async function scanQwenDates(
   const dirs = baseDir
     ? [baseDir]
     : [join(homedir(), '.qwen', 'projects'), join(homedir(), '.qwen', 'tmp')];
-  const files = [...new Set((await Promise.all(dirs.map(dir => walkFiles(dir, '.jsonl')))).flat())];
+  const allFiles = [...new Set((await Promise.all(dirs.map(dir => walkFiles(dir, '.jsonl')))).flat())];
+  const files = await keepFilesModifiedSince(allFiles, dates, filePath => filePath);
   if (files.length === 0) return emptyResult(dates);
 
   const grouped = initDateMap(dates);

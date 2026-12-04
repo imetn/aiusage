@@ -4,8 +4,10 @@ import type { ProductPricing } from '../types.js';
  * OpenAI（Codex / GPT 系列）。
  * 单价 USD / 1M tokens。来源：
  * - https://developers.openai.com/api/docs/models/gpt-6-astra
+ * - https://developers.openai.com/api/docs/models/gpt-6-sol
+ * - https://developers.openai.com/api/docs/models/gpt-6-luna
  * - https://developers.openai.com/api/docs/models/gpt-5.6-sol
- * 最近核对：2026-09-05
+ * 最近核对：2026-09-24
  *
  * 注意：deep-research 与 computer-use 此前在 worker/cli 表里写高了 2 倍，本次已校正。
  */
@@ -13,6 +15,60 @@ export const openai: Record<string, ProductPricing> = {
   codex: {
     models: {
       // ── GPT-6 系列 ──
+      // https://developers.openai.com/api/docs/models/gpt-6.2-astra (2026-11-18)
+      'gpt-6.2-astra': {
+        currency: 'USD',
+        effective_from: '2026-11-17',
+        notes: 'prompts over 272K input tokens bill the full request at long-context rates; cache writes use the 30-minute rate',
+        input_per_million: 8,
+        cached_input_per_million: 0.4,
+        cache_write_per_million: 10,
+        output_per_million: 40,
+        tiers: [
+          { threshold: 272_000, input_per_million: 8, cached_input_per_million: 0.4, cache_write_per_million: 10, output_per_million: 40 },
+          { input_per_million: 16, cached_input_per_million: 0.8, cache_write_per_million: 20, output_per_million: 60 },
+        ],
+      },
+      // https://developers.openai.com/api/docs/models/gpt-6.2-sol (2026-11-18)
+      'gpt-6.2-sol': {
+        currency: 'USD',
+        effective_from: '2026-11-17',
+        notes: 'prompts over 272K input tokens bill the full request at long-context rates; cache writes use the 30-minute rate',
+        input_per_million: 2,
+        cached_input_per_million: 0.1,
+        cache_write_per_million: 2.5,
+        output_per_million: 10,
+        tiers: [
+          { threshold: 272_000, input_per_million: 2, cached_input_per_million: 0.1, cache_write_per_million: 2.5, output_per_million: 10 },
+          { input_per_million: 4, cached_input_per_million: 0.2, cache_write_per_million: 5, output_per_million: 15 },
+        ],
+      },
+      // https://developers.openai.com/api/docs/models/gpt-6.1-terra (2026-11-14)
+      'gpt-6.1-terra': {
+        currency: 'USD',
+        notes: 'prompts over 272K input tokens bill the full request at long-context rates; cache write uses the 30-minute rate',
+        input_per_million: 1,
+        cached_input_per_million: 0.05,
+        cache_write_per_million: 1.25,
+        output_per_million: 5,
+        tiers: [
+          { threshold: 272_000, input_per_million: 1, cached_input_per_million: 0.05, cache_write_per_million: 1.25, output_per_million: 5 },
+          { input_per_million: 2, cached_input_per_million: 0.1, cache_write_per_million: 2.5, output_per_million: 7.5 },
+        ],
+      },
+      // https://developers.openai.com/api/docs/models/gpt-6.1-sol (2026-10-20)
+      'gpt-6.1-sol': {
+        currency: 'USD',
+        notes: 'prompts over 272K input tokens bill the full request at long-context rates',
+        input_per_million: 2,
+        cached_input_per_million: 0.1,
+        cache_write_per_million: 2.5,
+        output_per_million: 10,
+        tiers: [
+          { threshold: 272_000, input_per_million: 2, cached_input_per_million: 0.1, cache_write_per_million: 2.5, output_per_million: 10 },
+          { input_per_million: 4, cached_input_per_million: 0.2, cache_write_per_million: 5, output_per_million: 15 },
+        ],
+      },
       'gpt-6-astra': {
         currency: 'USD',
         notes: 'prompts over 272K input tokens bill the full request at long-context rates',
@@ -36,11 +92,57 @@ export const openai: Record<string, ProductPricing> = {
           },
         ],
       },
+      'gpt-6-sol': {
+        currency: 'USD',
+        notes: 'prompts over 272K input tokens bill the full request at long-context rates',
+        input_per_million: 2,
+        cached_input_per_million: 0.2,
+        cache_write_per_million: 2.5,
+        output_per_million: 10,
+        tiers: [
+          {
+            threshold: 272_000,
+            input_per_million: 2,
+            cached_input_per_million: 0.2,
+            cache_write_per_million: 2.5,
+            output_per_million: 10,
+          },
+          {
+            input_per_million: 4,
+            cached_input_per_million: 0.4,
+            cache_write_per_million: 5,
+            output_per_million: 15,
+          },
+        ],
+      },
+      'gpt-6-luna': {
+        currency: 'USD',
+        notes: 'prompts over 272K input tokens bill the full request at long-context rates',
+        input_per_million: 0.1,
+        cached_input_per_million: 0.01,
+        cache_write_per_million: 0.125,
+        output_per_million: 0.5,
+        tiers: [
+          {
+            threshold: 272_000,
+            input_per_million: 0.1,
+            cached_input_per_million: 0.01,
+            cache_write_per_million: 0.125,
+            output_per_million: 0.5,
+          },
+          {
+            input_per_million: 0.2,
+            cached_input_per_million: 0.02,
+            cache_write_per_million: 0.25,
+            output_per_million: 0.75,
+          },
+        ],
+      },
 
       // ── GPT-5.6 系列 ──
       'gpt-5.6-sol': {
         currency: 'USD',
-        notes: 'promotional pricing available at least through 2026-11-21; prompts over 272K input tokens bill the full request at long-context rates',
+        notes: 'promotional pricing extended through 2026-11-30 (standard $5/$0.5/$30 thereafter); prompts over 272K input tokens bill the full request at long-context rates',
         input_per_million: 4,
         cached_input_per_million: 0.4,
         cache_write_per_million: 5,

@@ -217,6 +217,8 @@ Configure at two levels:
 | GET | `/api/v1/public/overview?range=7d` | Summary and daily trend |
 | GET | `/api/v1/public/breakdowns?range=7d&limit=50` | Detailed breakdowns |
 
+Overview model shares, filter options, and model-to-project flows group known routing aliases under the underlying model. A `model` filter with that model name includes its aliases. An explicit raw alias can still select its own rows. Detailed breakdowns retain the original identifier, provider, and recorded cost.
+
 ---
 
 ## Supported Tools
@@ -225,7 +227,7 @@ The controller automatically detects and scans all installed tools:
 
 | Tool | Provider | Usage Source |
 |------|----------|--------------|
-| Claude Code | Anthropic / compatible wrappers | `~/.config/claude/projects/`, `~/.claude/projects/` |
+| Claude Code | Anthropic / compatible wrappers | `~/.config/claude/projects/`, `~/.claude/projects/`, `CLAUDE_CONFIG_DIR`, `~/.claude-*`, Claude Desktop Cowork session roots |
 | Codex CLI | OpenAI | `~/.codex/sessions/`, `~/.codex/archived_sessions/` |
 | Cursor | Cursor | Local `state.vscdb` credential + Cursor usage CSV API |
 | Copilot CLI | GitHub | `~/.copilot/otel/`, `~/.copilot/session-state/` |

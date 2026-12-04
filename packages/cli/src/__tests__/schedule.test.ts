@@ -1,8 +1,8 @@
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { parseInterval, resolveCommandPaths } from '../schedule.js';
+import { buildLaunchdPlist, parseInterval, resolveCommandPaths, rotateSyncLogIfNeeded } from '../schedule.js';
 
 const tempDirs: string[] = [];
 
@@ -39,5 +39,27 @@ describe('schedule', () => {
   it('parses schedule intervals', () => {
     expect(parseInterval('5m')).toEqual({ seconds: 300, label: '5m' });
     expect(parseInterval('2h')).toEqual({ seconds: 7200, label: '2h' });
+  });
+
+  it('builds launchd plist with background QoS and low-priority I/O', () => {
+    const plist = buildLaunchdPlist('/usr/local/bin/node', '/opt/aiusage/cli.js', 1800, '/tmp/sync.log');
+    expect(plist).toContain('<key>ProcessType</key>\n  <string>Background</string>');
+    expect(plist).toContain('<key>LowPriorityIO</key>\n  <true/>');
+    expect(plist).toContain('<key>Nice</key>\n  <integer>10</integer>');
+    expect(plist).toContain('<integer>1800</integer>');
+  });
+
+  it('rotates sync.log only when exceeding the max byte threshold', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aiusage-logrot-'));
+    tempDirs.push(root);
+    const logPath = join(root, 'sync.log');
+
+    await writeFile(logPath, 'small log\n', 'utf-8');
+    await expect(rotateSyncLogIfNeeded(logPath, 1024)).resolves.toBe(false);
+
+    await writeFile(logPath, 'x'.repeat(2048), 'utf-8');
+    await expect(rotateSyncLogIfNeeded(logPath, 1024)).resolves.toBe(true);
+    await expect(stat(logPath)).rejects.toThrow();
+    await expect(readFile(`${logPath}.1`, 'utf-8')).resolves.toHaveLength(2048);
   });
 });

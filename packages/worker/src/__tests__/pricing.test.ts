@@ -24,6 +24,28 @@ describe('getPricingCatalog', () => {
 // ─── calculateCost: 基本计费 ───
 
 describe('calculateCost: 基本计费', () => {
+  it.each(['1.7.12', '1.8.3'])('uses the usage date and separate reasoning for Codex GPT-6.2 costs (%s)', (version) => {
+    const breakdown = {
+      provider: 'openai', product: 'codex', channel: 'cli', model: 'gpt-6.2-sol-ultrafast', project: 'unknown',
+      eventCount: 2, inputTokens: 100_000, cachedInputTokens: 0, cacheWriteTokens: 0,
+      outputTokens: 50_000, reasoningOutputTokens: 50_000,
+    } as const;
+    expect(calculateIngestBreakdownCost(breakdown, '2026-11-18', version)).toMatchObject({
+      estimatedCostUsd: 3.6, costStatus: 'estimated',
+    });
+    expect(calculateIngestBreakdownCost(breakdown, '2027-03-02', version)).toMatchObject({
+      estimatedCostUsd: 7.2, costStatus: 'estimated',
+    });
+  });
+
+  it.each(['1.7.11', undefined])('keeps inclusive output on older or unidentified Codex uploads (%s)', (version) => {
+    const result = calculateIngestBreakdownCost({
+      provider: 'openai', product: 'codex', channel: 'cli', model: 'gpt-6.2-sol', project: 'unknown',
+      eventCount: 1, inputTokens: 100_000, cachedInputTokens: 0, cacheWriteTokens: 0,
+      outputTokens: 100_000, reasoningOutputTokens: 50_000,
+    }, '2026-11-18', version);
+    expect(result.estimatedCostUsd).toBe(1.2);
+  });
   it('优先采用 scanner 按请求累计的精确成本', () => {
     const result = calculateIngestBreakdownCost({
       provider: 'openai',
@@ -106,6 +128,41 @@ describe('calculateCost: 基本计费', () => {
 
     expect(result.estimatedCostUsd).toBe(0.42);
     expect(result.costStatus).toBe('exact');
+  });
+
+  it('始终采用 Grok CLI 供应商上报的精确费用，缺省时按含推理输出折算', () => {
+    const reported = calculateIngestBreakdownCost({
+      provider: 'xai',
+      product: 'grok-cli',
+      channel: 'cli',
+      model: 'grok-4.7-build',
+      project: '/tmp/project',
+      eventCount: 2,
+      inputTokens: 40_000,
+      cachedInputTokens: 60_000,
+      cacheWriteTokens: 0,
+      outputTokens: 6_000,
+      reasoningOutputTokens: 4_000,
+      costUSD: 1.2345,
+      pricingVersion: 'grok-provider',
+    });
+    expect(reported.estimatedCostUsd).toBe(1.2345);
+    expect(reported.costStatus).toBe('exact');
+
+    const fallback = calculateIngestBreakdownCost({
+      provider: 'xai',
+      product: 'grok-cli',
+      channel: 'cli',
+      model: 'grok-4.7',
+      project: '/tmp/project',
+      eventCount: 1,
+      inputTokens: 100_000,
+      cachedInputTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 60_000,
+      reasoningOutputTokens: 40_000,
+    });
+    expect(fallback.estimatedCostUsd).toBeCloseTo(0.8, 4); // 0.1M*$2 + 0.1M*$6
   });
 
   it('忽略旧 scanner 用作缺省值的零成本', () => {
@@ -414,5 +471,23 @@ describe('getWorstCostStatus', () => {
 
   it('空数组 → exact', () => {
     expect(getWorstCostStatus([])).toBe('exact');
+  });
+});
+
+describe('Antigravity disjoint output counters', () => {
+  const breakdown = {
+    provider: 'google', product: 'antigravity', channel: 'cli', model: 'gemini-4-neon-high', project: 'unknown',
+    eventCount: 1, inputTokens: 1_000_000, cachedInputTokens: 0, cacheWriteTokens: 0,
+    outputTokens: 200_000, reasoningOutputTokens: 800_000,
+  } as const;
+  it('bills visible and thinking output exactly once', () => {
+    expect(calculateIngestBreakdownCost(breakdown, '2026-11-23', '1.8.5')).toMatchObject({
+      estimatedCostUsd: 18, costStatus: 'estimated',
+    });
+  });
+  it('keeps client per-request reference prices estimated', () => {
+    expect(calculateIngestBreakdownCost({ ...breakdown, costUSD: 17.9999, pricingVersion: getPricingCatalog().version }, '2026-11-23', '1.8.5')).toMatchObject({
+      estimatedCostUsd: 17.9999, costStatus: 'estimated',
+    });
   });
 });
